@@ -41,6 +41,11 @@ export type PrincipalSession = {
     // Called when Google reports the account's grant is dead (invalid_grant):
     // drop the cached client and the stored grant so the user is told to reconnect.
     handleInvalidGrant?: (sub: string) => Promise<void>;
+    // Mint a short-lived signed URL for downloading one attachment (hosted only).
+    createDownloadUrl?: (
+        sub: string,
+        spec: { messageId: string; attachmentId: string; filename: string; mimeType: string },
+    ) => { url: string; expiresInSec: number };
 };
 
 export type ResolveSession = (extra?: any) => Promise<PrincipalSession> | PrincipalSession;

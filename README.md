@@ -598,7 +598,7 @@ Attachments (2):
 ```
 
 ### 4. **Download Attachment (`download_attachment`)**
-**NEW**: Downloads email attachments to your local filesystem.
+Downloads an email attachment. Local (stdio) mode saves it to your filesystem. Remote (HTTP) mode returns a short-lived download URL instead, so a large file never passes through the model's context.
 
 ```json
 {
@@ -612,8 +612,11 @@ Attachments (2):
 Parameters:
 - `messageId`: The ID of the email containing the attachment
 - `attachmentId`: The attachment ID (shown in enhanced email display)
-- `savePath`: Directory to save the file (optional, defaults to current directory)
-- `filename`: Custom filename (optional, uses original filename if not provided)
+- `returnContent`: Return the file inline in the tool result (optional, max 10 MB; images as image content, other types as an embedded base64 resource). Costly for large files; prefer the default.
+- `savePath`: Directory to save the file (optional, defaults to current directory; stdio only)
+- `filename`: Custom filename (optional, uses original filename if not provided; stdio only)
+
+**Remote mode:** the result contains a URL such as `https://your-host/download/<token>`. Fetch it with `curl -o file URL` or any download tool; no `Authorization` header is needed. The token is HMAC-signed, names exactly one attachment, expires after 15 minutes, and stops working if the mailbox is unlinked. Anyone holding the link can download that file until it expires, so treat it as sensitive.
 
 ### 5. Search Emails (`search_emails`)
 Searches for emails using Gmail search syntax.
