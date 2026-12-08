@@ -21,6 +21,9 @@ import { GmailOAuthProvider } from './provider.js';
 import { GmailClientCache, exchangeGoogleCode, buildGoogleAuthUrl, ReauthRequiredError } from './google.js';
 import type { OAuthStore } from './store.js';
 import { rejectedAllowlistEntry } from '../send-policy.js';
+import { hashToken } from './store.js';
+import { buildDownloadUrl } from './download-url.js';
+import { createDownloadHandler } from './download-route.js';
 import type { PrincipalSession, Account, ResolveSession, SendPolicy } from '../session.js';
 
 export type { McpServerFactory };
@@ -63,7 +66,17 @@ export async function startHttpServer(createMcpServer: McpServerFactory): Promis
     const resolveSession: ResolveSession = async (extra) => {
         const principalId = extra?.authInfo?.extra?.principalId as string | undefined;
         if (!principalId) throw new ReauthRequiredError('Missing authentication context.');
-        return buildPrincipalSession(config, store, cache, provider, principalId);
+        const session = await buildPrincipalSession(config, store, cache, provider, principalId);
+        const accessToken = extra?.authInfo?.token;
+        const expiresAt = extra?.authInfo?.expiresAt;
+        session.hosted = {
+            createDownloadUrl: typeof accessToken === 'string' && Number.isSafeInteger(expiresAt)
+                ? (sub, spec) => buildDownloadUrl(config.baseUrl, config.encryptionKey, {
+                    ...spec, principalId, sub, accessTokenHash: hashToken(accessToken),
+                }, expiresAt)
+                : undefined,
+        };
+        return session;
     };
 
     const app = express();
@@ -270,6 +283,7 @@ export async function startHttpServer(createMcpServer: McpServerFactory): Promis
     app.delete('/mcp', origin, bearer, mcp.methodNotAllowed);
 
     app.get('/healthz', (_req, res) => res.json({ status: 'ok' }));
+    app.get('/download', createDownloadHandler(config.encryptionKey, store, cache, config.resourceUrl, config.mcpScope));
 
     app.listen(config.port, () => {
         console.error(`Gmail MCP server (http) listening on port ${config.port}`);

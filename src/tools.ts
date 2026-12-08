@@ -186,6 +186,7 @@ export const CreateFilterFromTemplateSchema = z.object({
 export const DownloadAttachmentSchema = z.object({
  messageId: z.string().describe("ID of the email message containing the attachment"),
  attachmentId: z.string().describe("ID of the attachment to download"),
+ returnContent: z.boolean().optional().describe("Return bytes inline (up to 10 MiB) instead of a hosted capability or local file."),
  filename: z.string().optional().describe("Filename to save the attachment as (if not provided, uses original filename)"),
  savePath: z.string().optional().describe("Directory path to save the attachment (defaults to current directory)"),
 });
@@ -305,7 +306,7 @@ export const toolDefinitions: ToolDefinition[] = [
  },
  {
   name: "download_attachment",
-  description: "Downloads an email attachment to a specified location",
+  description: "Retrieve an attachment. Stdio saves a file; hosted mode returns a short-lived download capability, or inline bytes with returnContent.",
   schema: DownloadAttachmentSchema,
   scopes: ["gmail.readonly", "gmail.modify"],
   annotations: { title: "Download Attachment", readOnlyHint: true },

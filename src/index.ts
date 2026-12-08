@@ -23,6 +23,7 @@ import { DEFAULT_SCOPES, scopeNamesToUrls, parseScopes, validateScopes, hasScope
 import { toolDefinitions, toMcpTools, getToolByName, SendEmailSchema, ReadEmailSchema, SearchEmailsSchema, ModifyEmailSchema, DeleteEmailSchema, BatchModifyEmailsSchema, ReportPhishingSchema, BatchReportPhishingSchema, BatchDeleteEmailsSchema, CreateLabelSchema, UpdateLabelSchema, DeleteLabelSchema, GetOrCreateLabelSchema, CreateFilterSchema, GetFilterSchema, DeleteFilterSchema, CreateFilterFromTemplateSchema, DownloadAttachmentSchema, ReplyAllSchema, GetThreadSchema, ListInboxThreadsSchema, GetInboxWithThreadsSchema, DownloadEmailSchema, ModifyThreadSchema, SendDraftSchema, DeleteDraftSchema, UpdateDraftSchema, ReadDraftSchema, ListDraftsSchema, FindStrandedDraftsSchema, RepairDraftsSchema, ListSendAsSchema, TrashEmailSchema, BatchTrashEmailsSchema, GetSettingsSchema, SetSignatureSchema, UpdateSendAsSchema, SetVacationResponderSchema } from "./tools.js";
 import { gmailMessageToJson, emailToTxt, emailToHtml, EmailAttachment } from "./email-export.js";
 import type { Account, PrincipalSession, ResolveSession, SendPolicy } from "./session.js";
+import { MAX_HOSTED_ATTACHMENT_BYTES, MAX_INLINE_ATTACHMENT_BYTES } from "./http/download-url.js";
 import { disallowedRecipients, emailAddressOf, isPublicEmailDomain, rejectedAllowlistEntry, type SendContext } from "./send-policy.js";
 import { readAllSettings, setSignature, updateSendAs, setVacationResponder, formatSettingsSnapshot } from "./settings-manager.js";
 import { buildDraftSnapshot, mergeDraftEdit, assertFresh, assertAttachmentsSafe, describeMerge, draftToken, StaleDraftError, type DraftSnapshot } from "./draft-manager.js";
@@ -50,6 +51,16 @@ interface GmailMessagePart {
   data?: string;
  };
  parts?: GmailMessagePart[];
+}
+
+function findAttachmentPart(part: GmailMessagePart | undefined, attachmentId: string): GmailMessagePart | null {
+ if (!part) return null;
+ if (part.body?.attachmentId === attachmentId) return part;
+ for (const child of part.parts || []) {
+  const found = findAttachmentPart(child, attachmentId);
+  if (found) return found;
+ }
+ return null;
 }
 
 interface EmailContent {
@@ -668,7 +679,7 @@ async function main() {
  * local account; for http (multi-tenant) it is the caller's own Gmail client,
  * derived from the validated bearer token.
  */
-function createMcpServer(resolveSession: ResolveSession): Server {
+export function createMcpServer(resolveSession: ResolveSession): Server {
  // Server implementation
  const server = new Server(
   {
@@ -711,6 +722,8 @@ function createMcpServer(resolveSession: ResolveSession): Server {
   authorizedScopes: string[],
   sendCtx: SendContext,
   extra: any,
+  hosted?: PrincipalSession["hosted"],
+  accountSub?: string,
  ): Promise<any> {
   // Gate a send against the per-account policy. If recipients are blocked,
   // ask the user (elicitation) to allow once, always (save), or cancel.
@@ -1979,85 +1992,57 @@ function createMcpServer(resolveSession: ResolveSession): Server {
     }
     case "download_attachment": {
      const validatedArgs = DownloadAttachmentSchema.parse(args);
-
      try {
-      // Get the attachment data from Gmail API
-      const attachmentResponse = await gmail.users.messages.attachments.get({
-       userId: 'me',
-       messageId: validatedArgs.messageId,
-       id: validatedArgs.attachmentId,
-      });
-
-      if (!attachmentResponse.data.data) {
-       throw new Error('No attachment data received');
+      if (!hasScope(authorizedScopes, ['gmail.readonly', 'gmail.modify'])) throw new Error('Mailbox lacks read access');
+      if (hosted && (validatedArgs.savePath !== undefined || validatedArgs.filename !== undefined)) {
+       throw new Error('savePath and filename are only supported by the local server');
       }
-
-      // Decode the base64 data
-      const data = attachmentResponse.data.data;
-      const buffer = Buffer.from(data, 'base64url');
-
-      // Determine save path and filename
-      const savePath = validatedArgs.savePath || process.cwd();
-      let filename = validatedArgs.filename;
-
-      if (!filename) {
-       // Get original filename from message if not provided
-       const messageResponse = await gmail.users.messages.get({
-        userId: 'me',
-        id: validatedArgs.messageId,
-        format: 'full',
+      if (hosted && (!hosted.createDownloadUrl || !accountSub)) {
+       throw new Error('Hosted attachment access is unavailable');
+      }
+      const response = await gmail.users.messages.get(
+       { userId: 'me', id: validatedArgs.messageId, format: 'full' },
+       { maxContentLength: 8 * 1024 * 1024, maxRedirects: 0, timeout: 30_000 },
+      );
+      const part = findAttachmentPart(response.data.payload as GmailMessagePart | undefined, validatedArgs.attachmentId);
+      const size = part?.body?.size;
+      if (!part || !Number.isSafeInteger(size) || Number(size) < 0) throw new Error('Attachment metadata unavailable');
+      const name = part.filename || 'attachment';
+      const mimeType = part.mimeType || 'application/octet-stream';
+      const limit = validatedArgs.returnContent ? MAX_INLINE_ATTACHMENT_BYTES : MAX_HOSTED_ATTACHMENT_BYTES;
+      if ((hosted || validatedArgs.returnContent) && Number(size) > limit) throw new Error('Attachment exceeds the download limit');
+      if (hosted && !validatedArgs.returnContent) {
+       const { url, expiresInSec } = hosted.createDownloadUrl!(accountSub!, {
+        messageId: validatedArgs.messageId, attachmentId: validatedArgs.attachmentId, filename: name, mimeType, size: Number(size),
        });
-
-       // Find the attachment part to get original filename
-       const findAttachment = (part: any): string | null => {
-        if (part.body && part.body.attachmentId === validatedArgs.attachmentId) {
-         return part.filename || `attachment-${validatedArgs.attachmentId}`;
-        }
-        if (part.parts) {
-         for (const subpart of part.parts) {
-          const found = findAttachment(subpart);
-          if (found) return found;
-         }
-        }
-        return null;
-       };
-
-       filename = findAttachment(messageResponse.data.payload) || `attachment-${validatedArgs.attachmentId}`;
+       return { content: [{ type: "text", text: `Attachment ready: ${name}\nSize: ${size} bytes\nCapability: ${url}\nSend the URL fragment as a Bearer header to its /download endpoint. It expires in ${expiresInSec} seconds.` }] };
       }
-
-      // Sanitize filename to prevent path traversal
-      filename = path.basename(filename);
-
-      // Ensure save directory exists
-      if (!fs.existsSync(savePath)) {
-       fs.mkdirSync(savePath, { recursive: true });
+      const attachment = await gmail.users.messages.attachments.get(
+       { userId: 'me', messageId: validatedArgs.messageId, id: validatedArgs.attachmentId },
+       { maxContentLength: Math.ceil(limit * 4 / 3) + 65536, maxRedirects: 0, timeout: 30_000 },
+      );
+      const data = attachment.data.data;
+      if (typeof data !== 'string' || !/^[A-Za-z0-9_-]*={0,2}$/.test(data)) throw new Error('Attachment content unavailable');
+      const buffer = Buffer.from(data, 'base64url');
+      if (buffer.length !== size || ((hosted || validatedArgs.returnContent) && buffer.length > limit)) throw new Error('Attachment size mismatch');
+      if (validatedArgs.returnContent) {
+       const header = { type: "text", text: `Attachment: ${name}\nType: ${mimeType}\nSize: ${buffer.length} bytes` };
+       const data = buffer.toString('base64');
+       if (/^image\/(?:png|jpeg|gif|webp)$/i.test(mimeType)) return { content: [header, { type: "image", data, mimeType }] };
+       return { content: [header, { type: "resource", resource: {
+        uri: `gmail-attachment:///${encodeURIComponent(validatedArgs.messageId)}/${encodeURIComponent(name)}`, mimeType, blob: data,
+       } }] };
       }
-
-      // Resolve and validate final path stays within savePath
+      const savePath = validatedArgs.savePath || process.cwd();
+      const filename = path.basename(validatedArgs.filename || name);
+      if (!fs.existsSync(savePath)) fs.mkdirSync(savePath, { recursive: true });
       const resolvedSavePath = path.resolve(savePath);
       const fullPath = path.resolve(resolvedSavePath, filename);
-      if (!fullPath.startsWith(resolvedSavePath + path.sep) && fullPath !== resolvedSavePath) {
-       throw new Error('Invalid filename: path traversal detected');
-      }
+      if (!fullPath.startsWith(resolvedSavePath + path.sep) && fullPath !== resolvedSavePath) throw new Error('Invalid filename');
       fs.writeFileSync(fullPath, buffer);
-
-      return {
-       content: [
-        {
-         type: "text",
-         text: `Attachment downloaded successfully:\nFile: ${filename}\nSize: ${buffer.length} bytes\nSaved to: ${fullPath}`,
-        },
-       ],
-      };
-     } catch (error: any) {
-      return {
-       content: [
-        {
-         type: "text",
-         text: `Failed to download attachment: ${error.message}`,
-        },
-       ],
-      };
+      return { content: [{ type: "text", text: `Attachment downloaded successfully:\nFile: ${filename}\nSize: ${buffer.length} bytes\nSaved to: ${fullPath}` }] };
+     } catch {
+      return { isError: true, content: [{ type: "text", text: 'Failed to download attachment.' }] };
      }
     }
 
@@ -2526,6 +2511,9 @@ function createMcpServer(resolveSession: ResolveSession): Server {
   const multi = accounts.length > 1;
   const selector: string | undefined = args.account;
   const toolArgs = stripAccount(args);
+  if (name === "download_attachment" && multi && !selector) {
+   return errText('An explicit account is required when retrieving an attachment from multiple linked accounts.');
+  }
 
   if (WRITE_TOOLS.has(name)) {
    // Writes need an explicit account whenever the choice is ambiguous.
@@ -2557,13 +2545,13 @@ function createMcpServer(resolveSession: ResolveSession): Server {
 
   if (!multi) {
    const { gmail, authorizedScopes } = session.getClient(targets[0].sub);
-   return executeTool(name, toolArgs, gmail, authorizedScopes, sendCtx(targets[0]), extra);
+   return executeTool(name, toolArgs, gmail, authorizedScopes, sendCtx(targets[0]), extra, session.hosted, targets[0].sub);
   }
 
   const content: any[] = [];
   for (const acct of targets) {
    const { gmail, authorizedScopes } = session.getClient(acct.sub);
-   const result = await executeTool(name, toolArgs, gmail, authorizedScopes, sendCtx(acct), extra);
+   const result = await executeTool(name, toolArgs, gmail, authorizedScopes, sendCtx(acct), extra, session.hosted, acct.sub);
    content.push({ type: 'text', text: `=== ${acct.email}${acct.primary ? ' (primary)' : ''} ===` });
    for (const c of result?.content || []) content.push(c);
   }
@@ -2573,7 +2561,9 @@ function createMcpServer(resolveSession: ResolveSession): Server {
  return server;
 }
 
-main().catch((error) => {
- console.error('Server error:', error);
- process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+ main().catch((error) => {
+  console.error('Server error:', error);
+  process.exit(1);
+ });
+}

@@ -151,6 +151,11 @@ export class FirestoreOAuthStore implements OAuthStore {
         return snap.exists ? (stripMeta(snap.data()!) as AccessTokenRecord) : undefined;
     }
 
+    async getAccessTokenByHash(hash: string): Promise<AccessTokenRecord | undefined> {
+        const snap = await this.db.collection(C.accessTokens).doc(hash).get();
+        return snap.exists ? (stripMeta(snap.data()!) as AccessTokenRecord) : undefined;
+    }
+
     async putRefreshToken(token: string, record: RefreshTokenRecord): Promise<void> {
         await this.db
             .collection(C.refreshTokens)
