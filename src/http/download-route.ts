@@ -39,7 +39,7 @@ export function createDownloadHandler(key: Buffer, store: OAuthStore, cache: Cli
                 { maxContentLength: MAX_JSON_BYTES, maxRedirects: 0, timeout: 30_000 },
             );
             const data: unknown = result?.data?.data;
-            if (typeof data !== 'string' || data.length > Math.ceil(MAX_HOSTED_ATTACHMENT_BYTES * 4 / 3) + 4 ||
+            if (typeof data !== 'string' || data.length > Math.ceil(claims.size * 4 / 3) + 4 ||
                 !/^[A-Za-z0-9_-]*={0,2}$/.test(data)) { unavailable(); return; }
             const bytes = Buffer.from(data, 'base64url');
             if (bytes.length !== claims.size || bytes.length > MAX_HOSTED_ATTACHMENT_BYTES) { unavailable(); return; }

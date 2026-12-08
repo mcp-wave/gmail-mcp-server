@@ -2019,10 +2019,10 @@ export function createMcpServer(resolveSession: ResolveSession): Server {
       }
       const attachment = await gmail.users.messages.attachments.get(
        { userId: 'me', messageId: validatedArgs.messageId, id: validatedArgs.attachmentId },
-       { maxContentLength: Math.ceil(limit * 4 / 3) + 65536, maxRedirects: 0, timeout: 30_000 },
+       { maxContentLength: Math.ceil((hosted || validatedArgs.returnContent ? limit : Number(size)) * 4 / 3) + 65536, maxRedirects: 0, timeout: 30_000 },
       );
       const data = attachment.data.data;
-      if (typeof data !== 'string' || !/^[A-Za-z0-9_-]*={0,2}$/.test(data)) throw new Error('Attachment content unavailable');
+      if (typeof data !== 'string' || data.length > Math.ceil(Number(size) * 4 / 3) + 4 || !/^[A-Za-z0-9_-]*={0,2}$/.test(data)) throw new Error('Attachment content unavailable');
       const buffer = Buffer.from(data, 'base64url');
       if (buffer.length !== size || ((hosted || validatedArgs.returnContent) && buffer.length > limit)) throw new Error('Attachment size mismatch');
       if (validatedArgs.returnContent) {
