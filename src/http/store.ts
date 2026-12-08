@@ -158,6 +158,7 @@ export interface OAuthStore {
 
     putAccessToken(token: string, record: AccessTokenRecord): Promise<void>;
     getAccessToken(token: string): Promise<AccessTokenRecord | undefined>;
+    getAccessTokenByHash(hash: string): Promise<AccessTokenRecord | undefined>;
     putRefreshToken(token: string, record: RefreshTokenRecord): Promise<void>;
     getRefreshToken(token: string): Promise<RefreshTokenRecord | undefined>;
     markRefreshTokenUsed(token: string): Promise<void>;
@@ -362,6 +363,10 @@ export class FileOAuthStore implements OAuthStore {
 
     async getAccessToken(token: string): Promise<AccessTokenRecord | undefined> {
         return this.accessTokens.get(hashToken(token));
+    }
+
+    async getAccessTokenByHash(hash: string): Promise<AccessTokenRecord | undefined> {
+        return this.accessTokens.get(hash);
     }
 
     async putRefreshToken(token: string, record: RefreshTokenRecord): Promise<void> {
