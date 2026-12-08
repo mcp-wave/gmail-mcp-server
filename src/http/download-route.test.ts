@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import crypto from 'node:crypto';
 import express from 'express';
 import http from 'node:http';
@@ -108,6 +108,8 @@ describe('hosted attachment downloads', () => {
     });
 
     it('holds response slots until slow clients finish or close', async () => {
+        vi.useFakeTimers();
+        try {
         const store = {
             getAccessTokenByHash: async () => tokenRecord(),
             getPrincipal: async () => ({ id: 'p1', primarySub: 's1', accountSubs: ['s1'] }),
@@ -116,7 +118,7 @@ describe('hosted attachment downloads', () => {
             get: async () => ({ data: { data: bytes.toString('base64url') } }),
         } } } } }) };
         const handler = createDownloadHandler(key, store, cache, 'https://gmail.example/mcp', 'gmail');
-        const capability = buildDownloadUrl('https://gmail.example', key, claims, now() + 60).url;
+        const capability = buildDownloadUrl('https://gmail.example', key, claims, now() + 600).url;
         const req = { get: () => `Bearer ${new URL(capability).hash.slice(1)}` } as any;
         const response = () => Object.assign(new EventEmitter(), {
             statusCode: 200, writableEnded: false, destroyed: false,
@@ -133,6 +135,14 @@ describe('hosted attachment downloads', () => {
         const next = response();
         await handler(req, next as any, () => {});
         expect(next.statusCode).toBe(200);
-        for (const res of [...slow.slice(1), next]) res.emit('close');
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect([...slow.slice(1), next].every(res => res.destroyed)).toBe(true);
+        const afterDeadline = response();
+        await handler(req, afterDeadline as any, () => {});
+        expect(afterDeadline.statusCode).toBe(200);
+        afterDeadline.emit('close');
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
