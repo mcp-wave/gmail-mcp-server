@@ -582,23 +582,26 @@ Attachments (2):
 - spreadsheet.xlsx (application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, 89 KB, ID: BWHkeL8gkUt-j4HDRp6o98g_juI...)
 ```
 
-### 4. **Download Attachment (`download_attachment`)**
-**NEW**: Downloads email attachments to your local filesystem.
+### 4. Download Attachment (`download_attachment`)
 
-```json
-{
-  "messageId": "182ab45cd67ef",
-  "attachmentId": "ANGjdJ9fkTs-i3GCQo5o97f_itG...",
-  "savePath": "/path/to/downloads",
-  "filename": "downloaded_document.pdf"
-}
-```
+Pass `messageId` and `attachmentId` from `read_email`. When the connection has
+multiple accounts, pass the exact `account` as well.
 
-Parameters:
-- `messageId`: The ID of the email containing the attachment
-- `attachmentId`: The attachment ID (shown in enhanced email display)
-- `savePath`: Directory to save the file (optional, defaults to current directory)
-- `filename`: Custom filename (optional, uses original filename if not provided)
+- **Local stdio:** saves the attachment in the current directory. Optional
+  `savePath` and `filename` select another local destination.
+- **Hosted HTTP:** returns a short-lived capability such as
+  `https://gmail.example/download#<capability>`. The fragment is a credential.
+  Send it in the `Authorization: Bearer <capability>` header to the same URL
+  without the fragment. Disable redirects and do not log the URL or header.
+  The capability expires within 15 minutes or when its originating connection
+  expires, whichever comes first. Revoking the connection or unlinking the
+  mailbox also prevents later retrieval. Hosted downloads are limited to 30 MiB.
+- **Inline:** set `returnContent: true` for an MCP image or embedded resource,
+  limited to 10 MiB. Inline bytes enter the MCP result and may consume context.
+
+Hosted mode rejects `savePath` and `filename` because those paths belong to the
+server, not the remote client. A failed or oversized request does not create a
+server-side attachment file.
 
 ### 5. Search Emails (`search_emails`)
 Searches for emails using Gmail search syntax.

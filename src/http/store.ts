@@ -49,6 +49,8 @@ export interface PrincipalRecord {
     primarySub: string;
     /** All linked account subs (includes primarySub). */
     accountSubs: string[];
+    /** Incremented whenever linked-account membership changes. */
+    membershipVersion?: number;
     createdAt: number;
 }
 
@@ -158,6 +160,7 @@ export interface OAuthStore {
 
     putAccessToken(token: string, record: AccessTokenRecord): Promise<void>;
     getAccessToken(token: string): Promise<AccessTokenRecord | undefined>;
+    getAccessTokenByHash(hash: string): Promise<AccessTokenRecord | undefined>;
     putRefreshToken(token: string, record: RefreshTokenRecord): Promise<void>;
     getRefreshToken(token: string): Promise<RefreshTokenRecord | undefined>;
     markRefreshTokenUsed(token: string): Promise<void>;
@@ -364,6 +367,10 @@ export class FileOAuthStore implements OAuthStore {
         return this.accessTokens.get(hashToken(token));
     }
 
+    async getAccessTokenByHash(hash: string): Promise<AccessTokenRecord | undefined> {
+        return this.accessTokens.get(hash);
+    }
+
     async putRefreshToken(token: string, record: RefreshTokenRecord): Promise<void> {
         this.refreshTokens.set(hashToken(token), record);
         this.persist();
@@ -488,14 +495,16 @@ export class FileOAuthStore implements OAuthStore {
         const p = this.principals.get(principalId);
         if (p && !p.accountSubs.includes(sub)) {
             p.accountSubs.push(sub);
+            p.membershipVersion = (p.membershipVersion ?? 0) + 1;
             this.persist();
         }
     }
 
     async unlinkAccount(principalId: string, sub: string): Promise<void> {
         const p = this.principals.get(principalId);
-        if (!p || sub === p.primarySub) return; // the primary is never unlinkable
+        if (!p || sub === p.primarySub || !p.accountSubs.includes(sub)) return;
         p.accountSubs = p.accountSubs.filter((s) => s !== sub);
+        p.membershipVersion = (p.membershipVersion ?? 0) + 1;
         this.principalAccounts.delete(accountKey(principalId, sub));
         // Keep the shared Google grant alive while any other principal links it.
         const stillLinked = [...this.principals.values()].some((o) =>
