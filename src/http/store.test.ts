@@ -109,8 +109,10 @@ describe('FileOAuthStore token families', () => {
         await store.putAccessToken(at, { clientId: 'c1', principalId: 's', mcpScope: 'gmail', resource: 'r', familyId: 'fam', expiresAtSec: now + 3600 });
         await store.putRefreshToken(rt, { clientId: 'c1', principalId: 's', mcpScope: 'gmail', resource: 'r', familyId: 'fam', createdAtSec: now, used: false });
         expect(await store.getAccessToken(at)).toBeDefined();
+        expect(await store.getAccessTokenByHash(hashToken(at))).toBeDefined();
         await store.revokeFamily('fam');
         expect(await store.getAccessToken(at)).toBeUndefined();
+        expect(await store.getAccessTokenByHash(hashToken(at))).toBeUndefined();
         expect(await store.getRefreshToken(rt)).toBeUndefined();
     });
 });

@@ -21,8 +21,7 @@ import { GmailOAuthProvider } from './provider.js';
 import { GmailClientCache, exchangeGoogleCode, buildGoogleAuthUrl, ReauthRequiredError } from './google.js';
 import type { OAuthStore } from './store.js';
 import { rejectedAllowlistEntry } from '../send-policy.js';
-import { hashToken } from './store.js';
-import { buildDownloadUrl } from './download-url.js';
+import { hostedAttachmentContext } from './download-session.js';
 import { createDownloadHandler } from './download-route.js';
 import type { PrincipalSession, Account, ResolveSession, SendPolicy } from '../session.js';
 
@@ -67,15 +66,7 @@ export async function startHttpServer(createMcpServer: McpServerFactory): Promis
         const principalId = extra?.authInfo?.extra?.principalId as string | undefined;
         if (!principalId) throw new ReauthRequiredError('Missing authentication context.');
         const session = await buildPrincipalSession(config, store, cache, provider, principalId);
-        const accessToken = extra?.authInfo?.token;
-        const expiresAt = extra?.authInfo?.expiresAt;
-        session.hosted = {
-            createDownloadUrl: typeof accessToken === 'string' && Number.isSafeInteger(expiresAt)
-                ? (sub, spec) => buildDownloadUrl(config.baseUrl, config.encryptionKey, {
-                    ...spec, principalId, sub, accessTokenHash: hashToken(accessToken),
-                }, expiresAt)
-                : undefined,
-        };
+        session.hosted = hostedAttachmentContext(config.baseUrl, config.encryptionKey, principalId, extra?.authInfo);
         return session;
     };
 
