@@ -2053,7 +2053,9 @@ export function createMcpServer(resolveSession: ResolveSession): Server {
       if (!fullPath.startsWith(resolvedSavePath + path.sep) && fullPath !== resolvedSavePath) throw new Error('Invalid filename');
       fs.writeFileSync(fullPath, buffer);
       return { content: [{ type: "text", text: `Attachment downloaded successfully:\nFile: ${filename}\nSize: ${buffer.length} bytes\nSaved to: ${fullPath}` }] };
-     } catch {
+     } catch (err) {
+      const code = (err as { code?: unknown })?.code;
+      console.error('Attachment retrieval failed', { code: typeof code === 'number' ? code : undefined });
       return { isError: true, content: [{ type: "text", text: 'Failed to download attachment.' }] };
      }
     }
