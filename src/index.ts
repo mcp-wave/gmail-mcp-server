@@ -2055,7 +2055,9 @@ export function createMcpServer(resolveSession: ResolveSession): Server {
       return { content: [{ type: "text", text: `Attachment downloaded successfully:\nFile: ${filename}\nSize: ${buffer.length} bytes\nSaved to: ${fullPath}` }] };
      } catch (err) {
       const code = (err as { code?: unknown })?.code;
-      console.error('Attachment retrieval failed', { code: typeof code === 'number' ? code : undefined });
+      const allowed = ['Mailbox lacks read access', 'savePath and filename are only supported by the local server', 'Hosted attachment access is unavailable', 'Attachment metadata unavailable', 'Attachment exceeds the download limit', 'Attachment content unavailable', 'Attachment size mismatch', 'Invalid attachment capability', 'Access token expired'];
+      const message = err instanceof Error && allowed.includes(err.message) ? err.message : 'provider_error';
+      console.error('Attachment retrieval failed', { code: typeof code === 'number' ? code : undefined, reason: message });
       return { isError: true, content: [{ type: "text", text: 'Failed to download attachment.' }] };
      }
     }
