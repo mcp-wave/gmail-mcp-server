@@ -292,7 +292,7 @@ export class FirestoreOAuthStore implements OAuthStore {
             if (!snap.exists) return;
             const p = snap.data() as PrincipalRecord;
             if (!p.accountSubs.includes(sub)) {
-                tx.update(ref, { accountSubs: [...p.accountSubs, sub] });
+                tx.update(ref, { accountSubs: [...p.accountSubs, sub], membershipVersion: (p.membershipVersion ?? 0) + 1 });
             }
         });
     }
@@ -303,8 +303,8 @@ export class FirestoreOAuthStore implements OAuthStore {
             const snap = await tx.get(ref);
             if (!snap.exists) return false;
             const p = snap.data() as PrincipalRecord;
-            if (sub === p.primarySub) return false; // the primary is never unlinkable
-            tx.update(ref, { accountSubs: p.accountSubs.filter((s) => s !== sub) });
+            if (sub === p.primarySub || !p.accountSubs.includes(sub)) return false;
+            tx.update(ref, { accountSubs: p.accountSubs.filter((s) => s !== sub), membershipVersion: (p.membershipVersion ?? 0) + 1 });
             return true;
         });
         if (!removed) return;

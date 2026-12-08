@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { EventEmitter } from 'node:events';
 import { createDownloadHandler } from './download-route.js';
 import { buildDownloadUrl, MAX_HOSTED_ATTACHMENT_BYTES, signDownloadToken } from './download-url.js';
 import type { AccessTokenRecord, OAuthStore } from './store.js';
@@ -10,7 +11,7 @@ import type { AccessTokenRecord, OAuthStore } from './store.js';
 const key = crypto.randomBytes(32);
 const now = () => Math.floor(Date.now() / 1000);
 const bytes = Buffer.from('PK\u0003\u0004fixture');
-const claims = { principalId: 'p1', sub: 's1', accessTokenHash: 'a'.repeat(64), messageId: 'm1', attachmentId: 'a1', filename: '../report.zip', mimeType: 'application/zip', size: bytes.length };
+const claims = { principalId: 'p1', sub: 's1', membershipVersion: 0, accessTokenHash: 'a'.repeat(64), messageId: 'm1', attachmentId: 'a1', filename: '../report.zip', mimeType: 'application/zip', size: bytes.length };
 const tokenRecord = () => ({ clientId: 'client', principalId: 'p1', mcpScope: 'gmail', resource: 'https://gmail.example/mcp', familyId: 'family', expiresAtSec: now() + 3600 });
 
 describe('hosted attachment downloads', () => {
@@ -20,6 +21,7 @@ describe('hosted attachment downloads', () => {
     async function setup() {
         let access: AccessTokenRecord | undefined = tokenRecord();
         let linked = true;
+        let version = 0;
         let scopes = ['gmail.readonly'];
         let data = bytes.toString('base64url');
         let calls = 0;
@@ -31,21 +33,22 @@ describe('hosted attachment downloads', () => {
         const optionsSeen: unknown[] = [];
         const store = {
             getAccessTokenByHash: async (hash: string) => hash === claims.accessTokenHash ? access : undefined,
-            getPrincipal: async () => linked ? { id: 'p1', primarySub: 's1', accountSubs: ['s1'] } : undefined,
+            getPrincipal: async () => linked ? { id: 'p1', primarySub: 's1', accountSubs: ['s1'], membershipVersion: version } : undefined,
         } as unknown as OAuthStore;
         const cache = { getForUser: async () => ({ scopeNames: scopes, gmail: { users: { messages: { attachments: { get: async (_params: unknown, opts: unknown) => {
             calls++; optionsSeen.push(opts); if (wait) { if (++heldCalls === 4) entered?.(); await wait; } return { data: { data } };
         } } } } } }) };
         const app = express();
-        app.get('/download', createDownloadHandler(key, store, cache, 'https://gmail.example/mcp', 'gmail'));
+        app.get('/download', createDownloadHandler(key, store, cache, 'https://gmail.example:443/mcp', 'gmail'));
         const server = http.createServer(app);
         await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
         servers.push(server);
         const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
         const capability = buildDownloadUrl(origin, key, claims, now() + 600).url;
-        const get = (credential = new URL(capability).hash.slice(1)) => fetch(`${origin}/download`, { headers: { authorization: `Bearer ${credential}` }, redirect: 'manual' });
+        const get = (credential = new URL(capability).hash.slice(1), scheme = 'Bearer') => fetch(`${origin}/download`, { headers: { authorization: `${scheme} ${credential}` }, redirect: 'manual' });
         return { capability, get, calls: () => calls, optionsSeen,
             revoke: () => { access = undefined; }, unlink: () => { linked = false; },
+            relink: () => { linked = true; version++; },
             denyScope: () => { scopes = ['gmail.send']; }, changeData: (v: string) => { data = v; },
             hold: () => { wait = new Promise<void>(resolve => { release = resolve; }); enteredPromise = new Promise<void>(resolve => { entered = resolve; }); return enteredPromise; }, release: () => release?.() };
     }
@@ -81,6 +84,14 @@ describe('hosted attachment downloads', () => {
         }
     });
 
+    it('accepts case-insensitive bearer schemes and invalidates a capability after relink', async () => {
+        const f = await setup();
+        expect((await f.get(undefined, 'bearer')).status).toBe(200);
+        f.unlink();
+        f.relink();
+        expect((await f.get()).status).toBe(404);
+    });
+
     it('rejects mismatched attachment bytes and bounds concurrent fetches', async () => {
         const f = await setup();
         f.changeData(Buffer.alloc(2).toString('base64url'));
@@ -94,5 +105,34 @@ describe('hosted attachment downloads', () => {
         expect((await Promise.all(pending)).map(response => response.status)).toEqual([200, 200, 200, 200]);
         const oversized = signDownloadToken(key, { ...claims, size: MAX_HOSTED_ATTACHMENT_BYTES + 1 }, now() + 60);
         expect((await f.get(oversized)).status).toBe(404);
+    });
+
+    it('holds response slots until slow clients finish or close', async () => {
+        const store = {
+            getAccessTokenByHash: async () => tokenRecord(),
+            getPrincipal: async () => ({ id: 'p1', primarySub: 's1', accountSubs: ['s1'] }),
+        } as unknown as OAuthStore;
+        const cache = { getForUser: async () => ({ scopeNames: ['gmail.readonly'], gmail: { users: { messages: { attachments: {
+            get: async () => ({ data: { data: bytes.toString('base64url') } }),
+        } } } } }) };
+        const handler = createDownloadHandler(key, store, cache, 'https://gmail.example/mcp', 'gmail');
+        const capability = buildDownloadUrl('https://gmail.example', key, claims, now() + 60).url;
+        const req = { get: () => `Bearer ${new URL(capability).hash.slice(1)}` } as any;
+        const response = () => Object.assign(new EventEmitter(), {
+            statusCode: 200, writableEnded: false, destroyed: false,
+            set() { return this; }, status(code: number) { this.statusCode = code; return this; },
+            type() { return this; }, send() { this.writableEnded = true; return this; },
+            destroy() { this.destroyed = true; this.emit('close'); },
+        });
+        const slow = Array.from({ length: 4 }, response);
+        await Promise.all(slow.map(res => handler(req, res as any, () => {})));
+        const blocked = response();
+        await handler(req, blocked as any, () => {});
+        expect(blocked.statusCode).toBe(503);
+        slow[0].emit('finish');
+        const next = response();
+        await handler(req, next as any, () => {});
+        expect(next.statusCode).toBe(200);
+        for (const res of [...slow.slice(1), next]) res.emit('close');
     });
 });

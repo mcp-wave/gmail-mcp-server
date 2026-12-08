@@ -16,6 +16,7 @@ export interface DownloadClaims extends DownloadSpec {
     principalId: string;
     sub: string;
     accessTokenHash: string;
+    membershipVersion: number;
     iat: number;
     exp: number;
 }
@@ -55,6 +56,7 @@ export function verifyDownloadToken(key: Buffer, token: string, now = Date.now()
         field => typeof c[field] === 'string' && (c[field] as string).length > 0 && (c[field] as string).length <= 2048,
     ) || typeof c.accessTokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(c.accessTokenHash) ||
         !Number.isSafeInteger(c.size) || Number(c.size) < 0 || Number(c.size) > MAX_HOSTED_ATTACHMENT_BYTES ||
+        !Number.isSafeInteger(c.membershipVersion) || Number(c.membershipVersion) < 0 ||
         !Number.isSafeInteger(c.iat) || !Number.isSafeInteger(c.exp)) return null;
     const second = Math.floor(now / 1000);
     if (Number(c.iat) > second || Number(c.exp) <= second || Number(c.exp) - Number(c.iat) > DOWNLOAD_URL_TTL_SEC) return null;
@@ -63,11 +65,14 @@ export function verifyDownloadToken(key: Buffer, token: string, now = Date.now()
 
 export function buildDownloadUrl(baseUrl: string, key: Buffer, claims: Omit<DownloadClaims, 'iat' | 'exp'>, accessExpiresAtSec: number): { url: string; expiresInSec: number } {
     const now = Date.now();
-    const token = signDownloadToken(key, claims, accessExpiresAtSec, now);
+    const normalized = { ...claims, filename: safeDownloadFilename(claims.filename), mimeType: claims.mimeType.slice(0, 255) || 'application/octet-stream' };
+    const token = signDownloadToken(key, normalized, accessExpiresAtSec, now);
+    if (!verifyDownloadToken(key, token, now)) throw new Error('Invalid attachment capability');
     return { url: `${baseUrl}/download#${token}`, expiresInSec: Math.min(DOWNLOAD_URL_TTL_SEC, accessExpiresAtSec - Math.floor(now / 1000)) };
 }
 
 export function safeDownloadFilename(name: string): string {
     const base = name.split(/[\\/]/).pop() || 'attachment';
-    return base.replace(/[\u0000-\u001f\u007f"]/g, '_').slice(0, 200) || 'attachment';
+    const valid = Buffer.from(base.replace(/[\u0000-\u001f\u007f"]/g, '_'), 'utf8').toString('utf8');
+    return Array.from(valid).slice(0, 200).join('') || 'attachment';
 }

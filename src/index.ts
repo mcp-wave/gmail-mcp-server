@@ -62,6 +62,12 @@ function findAttachmentPart(part: GmailMessagePart | undefined, attachmentId: st
  }
  return null;
 }
+// Gmail partial responses omit unrelated message body bytes from metadata reads.
+const ATTACHMENT_FIELDS = (() => {
+ let fields = 'mimeType,filename,body(attachmentId,size)';
+ for (let depth = 0; depth < 20; depth++) fields = `mimeType,filename,body(attachmentId,size),parts(${fields})`;
+ return `payload(${fields})`;
+})();
 
 interface EmailContent {
  text: string;
@@ -2000,15 +2006,21 @@ export function createMcpServer(resolveSession: ResolveSession): Server {
       if (hosted && (!hosted.createDownloadUrl || !accountSub)) {
        throw new Error('Hosted attachment access is unavailable');
       }
-      const response = await gmail.users.messages.get(
-       { userId: 'me', id: validatedArgs.messageId, format: 'full' },
-       { maxContentLength: 8 * 1024 * 1024, maxRedirects: 0, timeout: 30_000 },
-      );
-      const part = findAttachmentPart(response.data.payload as GmailMessagePart | undefined, validatedArgs.attachmentId);
-      const size = part?.body?.size;
-      if (!part || !Number.isSafeInteger(size) || Number(size) < 0) throw new Error('Attachment metadata unavailable');
-      const name = part.filename || 'attachment';
-      const mimeType = part.mimeType || 'application/octet-stream';
+      const directLocal = !hosted && !validatedArgs.returnContent && validatedArgs.filename !== undefined;
+      let size: number | undefined;
+      let name = validatedArgs.filename || 'attachment';
+      let mimeType = 'application/octet-stream';
+      if (!directLocal) {
+       const response = await gmail.users.messages.get(
+        { userId: 'me', id: validatedArgs.messageId, format: 'full', fields: ATTACHMENT_FIELDS },
+        { maxContentLength: 8 * 1024 * 1024, maxRedirects: 0, timeout: 30_000 },
+       );
+       const part = findAttachmentPart(response.data.payload as GmailMessagePart | undefined, validatedArgs.attachmentId);
+       if (!part || !Number.isSafeInteger(part.body?.size) || Number(part.body?.size) < 0) throw new Error('Attachment metadata unavailable');
+       size = Number(part.body!.size);
+       name = part.filename || 'attachment';
+       mimeType = part.mimeType || 'application/octet-stream';
+      }
       const limit = validatedArgs.returnContent ? MAX_INLINE_ATTACHMENT_BYTES : MAX_HOSTED_ATTACHMENT_BYTES;
       if ((hosted || validatedArgs.returnContent) && Number(size) > limit) throw new Error('Attachment exceeds the download limit');
       if (hosted && !validatedArgs.returnContent) {
@@ -2019,12 +2031,12 @@ export function createMcpServer(resolveSession: ResolveSession): Server {
       }
       const attachment = await gmail.users.messages.attachments.get(
        { userId: 'me', messageId: validatedArgs.messageId, id: validatedArgs.attachmentId },
-       { maxContentLength: Math.ceil((hosted || validatedArgs.returnContent ? limit : Number(size)) * 4 / 3) + 65536, maxRedirects: 0, timeout: 30_000 },
+       { maxContentLength: size === undefined ? undefined : Math.ceil((hosted || validatedArgs.returnContent ? limit : size) * 4 / 3) + 65536, maxRedirects: 0, timeout: 30_000 },
       );
       const data = attachment.data.data;
-      if (typeof data !== 'string' || data.length > Math.ceil(Number(size) * 4 / 3) + 4 || !/^[A-Za-z0-9_-]*={0,2}$/.test(data)) throw new Error('Attachment content unavailable');
+      if (typeof data !== 'string' || (size !== undefined && data.length > Math.ceil(size * 4 / 3) + 4) || !/^[A-Za-z0-9_-]*={0,2}$/.test(data)) throw new Error('Attachment content unavailable');
       const buffer = Buffer.from(data, 'base64url');
-      if (buffer.length !== size || ((hosted || validatedArgs.returnContent) && buffer.length > limit)) throw new Error('Attachment size mismatch');
+      if ((size !== undefined && buffer.length !== size) || ((hosted || validatedArgs.returnContent) && buffer.length > limit)) throw new Error('Attachment size mismatch');
       if (validatedArgs.returnContent) {
        const header = { type: "text", text: `Attachment: ${name}\nType: ${mimeType}\nSize: ${buffer.length} bytes` };
        const data = buffer.toString('base64');
@@ -2543,9 +2555,10 @@ export function createMcpServer(resolveSession: ResolveSession): Server {
    targets = accounts;
   }
 
-  if (!multi) {
+  if (!multi || targets.length === 1) {
    const { gmail, authorizedScopes } = session.getClient(targets[0].sub);
-   return executeTool(name, toolArgs, gmail, authorizedScopes, sendCtx(targets[0]), extra, session.hosted, targets[0].sub);
+   const result = await executeTool(name, toolArgs, gmail, authorizedScopes, sendCtx(targets[0]), extra, session.hosted, targets[0].sub);
+   return multi ? annotate(targets[0].email, targets[0].primary, result) : result;
   }
 
   const content: any[] = [];
@@ -2561,7 +2574,7 @@ export function createMcpServer(resolveSession: ResolveSession): Server {
  return server;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
  main().catch((error) => {
   console.error('Server error:', error);
   process.exit(1);

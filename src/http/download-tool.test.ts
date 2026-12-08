@@ -42,7 +42,7 @@ describe('attachment tool over the real MCP transport', () => {
   servers.push(server);
   const client = new Client({ name: 'test', version: '1' });
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`)));
-  return { client, reads: () => reads };
+  return { client, reads: () => reads, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp` };
  }
 
  it('returns a hosted capability and inline bytes without touching a server path', async () => {
@@ -68,6 +68,8 @@ describe('attachment tool over the real MCP transport', () => {
   expect(reads()).toBe(0);
   const selected = await client.callTool({ name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'a1', account: 'user1@example.test' } });
   expect(contentText(selected)).toContain('download#fixture');
+  const missing = await client.callTool({ name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'missing', account: 'user1@example.test' } });
+  expect(missing.isError).toBe(true);
   await client.close();
  });
 
@@ -79,4 +81,25 @@ describe('attachment tool over the real MCP transport', () => {
   expect(fs.readFileSync(path.join(dir, 'report.zip'))).toEqual(bytes);
   await client.close();
  });
+ it('rejects batched inline downloads before fetching any mailbox data', async () => {
+  const { client, reads, url } = await setup(true);
+  const response = await fetch(url, {
+   method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+   body: JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'a1', returnContent: true } } }]),
+  });
+  expect(response.status).toBe(400);
+  expect(reads()).toBe(0);
+  await client.close();
+ });
+
+ it('preserves direct local download when a filename is supplied', async () => {
+  const { client, reads } = await setup(false);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gmail-attachment-test-')); dirs.push(dir);
+  const result = await client.callTool({ name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'a1', savePath: dir, filename: 'local.zip' } });
+  expect(result.isError).not.toBe(true);
+  expect(reads()).toBe(1);
+  expect(fs.readFileSync(path.join(dir, 'local.zip'))).toEqual(bytes);
+  await client.close();
+ });
+
 });

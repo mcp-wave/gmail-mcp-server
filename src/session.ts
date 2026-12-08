@@ -31,6 +31,7 @@ export type Account = {
  */
 export type PrincipalSession = {
     principalId: string;
+    membershipVersion?: number;
     accounts: Account[];
     getClient: (sub: string) => { gmail: GmailClient; authorizedScopes: string[] };
     // Account-management ops, present only on the hosted (multi-account) server.

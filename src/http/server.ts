@@ -66,7 +66,7 @@ export async function startHttpServer(createMcpServer: McpServerFactory): Promis
         const principalId = extra?.authInfo?.extra?.principalId as string | undefined;
         if (!principalId) throw new ReauthRequiredError('Missing authentication context.');
         const session = await buildPrincipalSession(config, store, cache, provider, principalId);
-        session.hosted = hostedAttachmentContext(config.baseUrl, config.encryptionKey, principalId, extra?.authInfo);
+        session.hosted = hostedAttachmentContext(config.baseUrl, config.encryptionKey, principalId, extra?.authInfo, session.membershipVersion ?? 0);
         return session;
     };
 
@@ -414,6 +414,7 @@ async function buildPrincipalSession(
 
     return {
         principalId,
+        membershipVersion: principal.membershipVersion ?? 0,
         accounts,
         getClient: (sub: string) => {
             const c = clients.get(sub);

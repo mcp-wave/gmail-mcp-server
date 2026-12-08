@@ -172,3 +172,19 @@ describe('FileOAuthStore sweep', () => {
         fs.rmSync(dir, { recursive: true, force: true });
     });
 });
+
+it('persists membership changes across unlink and relink', async () => {
+    const dir = tmpDir();
+    const key = crypto.randomBytes(32);
+    try {
+        const store = new FileOAuthStore(dir, key);
+        await store.createPrincipal({ id: 'p', primarySub: 'primary', accountSubs: ['primary', 'second'], createdAt: Date.now() });
+        await store.unlinkAccount('p', 'second');
+        expect((await store.getPrincipal('p'))?.membershipVersion).toBe(1);
+        await store.addAccountToPrincipal('p', 'second');
+        const reloaded = new FileOAuthStore(dir, key);
+        expect((await reloaded.getPrincipal('p'))?.membershipVersion).toBe(2);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

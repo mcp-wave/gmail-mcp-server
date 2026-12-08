@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { buildDownloadUrl, DOWNLOAD_URL_TTL_SEC, MAX_HOSTED_ATTACHMENT_BYTES, safeDownloadFilename, signDownloadToken, verifyDownloadToken } from './download-url.js';
 
 const key = crypto.randomBytes(32);
-const claims = { principalId: 'principal', sub: 'account', accessTokenHash: 'a'.repeat(64), messageId: 'message', attachmentId: 'attachment', filename: 'report.zip', mimeType: 'application/zip', size: 12 };
+const claims = { principalId: 'principal', sub: 'account', membershipVersion: 0, accessTokenHash: 'a'.repeat(64), messageId: 'message', attachmentId: 'attachment', filename: 'report.zip', mimeType: 'application/zip', size: 12 };
 
 describe('attachment download capabilities', () => {
     it('round trips without placing the capability in the request path', () => {
@@ -37,5 +37,14 @@ describe('attachment download capabilities', () => {
     it('sanitizes filenames without exposing filesystem paths or header controls', () => {
         expect(safeDownloadFilename('../../etc/passwd')).toBe('passwd');
         expect(safeDownloadFilename('a"b\r\nc.txt')).toBe('a_b__c.txt');
+        expect(safeDownloadFilename('a'.repeat(199) + '😀x')).toBe('a'.repeat(199) + '😀');
+        expect(() => encodeURIComponent(safeDownloadFilename('broken\uD800'))).not.toThrow();
+    });
+
+    it('never returns a capability that the verifier rejects for oversized metadata', () => {
+        const long = { ...claims, filename: 'x'.repeat(3000), mimeType: 'a'.repeat(3000) };
+        const { url } = buildDownloadUrl('https://gmail.example', key, long, Math.floor(Date.now() / 1000) + 60);
+        expect(verifyDownloadToken(key, new URL(url).hash.slice(1))).toMatchObject({ filename: 'x'.repeat(200), mimeType: 'a'.repeat(255) });
+        expect(() => buildDownloadUrl('https://gmail.example', key, { ...claims, attachmentId: 'x'.repeat(5000) }, Math.floor(Date.now() / 1000) + 60)).toThrow('Invalid attachment capability');
     });
 });
