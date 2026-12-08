@@ -602,6 +602,9 @@ multiple accounts, pass the exact `account` as well.
 Hosted mode rejects `savePath` and `filename` because those paths belong to the
 server, not the remote client. A failed or oversized request does not create a
 server-side attachment file.
+For failed attachment requests, hosted server logs include the provider status
+code when one is available, without including mailbox content or capability
+credentials.
 
 ### 5. Search Emails (`search_emails`)
 Searches for emails using Gmail search syntax.
