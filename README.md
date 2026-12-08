@@ -598,6 +598,9 @@ multiple accounts, pass the exact `account` as well.
   mailbox also prevents later retrieval. Hosted downloads are limited to 30 MiB.
 - **Inline:** set `returnContent: true` for an MCP image or embedded resource,
   limited to 10 MiB. Inline bytes enter the MCP result and may consume context.
+  Gmail can issue different attachment identifiers on separate message reads;
+  use the identifier returned by `read_email` rather than matching it against
+  a later read. If the filename is unavailable, the download uses `attachment`.
 
 Hosted mode rejects `savePath` and `filename` because those paths belong to the
 server, not the remote client. A failed or oversized request does not create a

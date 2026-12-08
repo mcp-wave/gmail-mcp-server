@@ -2006,37 +2006,35 @@ export function createMcpServer(resolveSession: ResolveSession): Server {
       if (hosted && (!hosted.createDownloadUrl || !accountSub)) {
        throw new Error('Hosted attachment access is unavailable');
       }
-      const directLocal = !hosted && !validatedArgs.returnContent && validatedArgs.filename !== undefined;
-      let size: number | undefined;
+      const limit = validatedArgs.returnContent ? MAX_INLINE_ATTACHMENT_BYTES : MAX_HOSTED_ATTACHMENT_BYTES;
+      const attachment = await gmail.users.messages.attachments.get(
+       { userId: 'me', messageId: validatedArgs.messageId, id: validatedArgs.attachmentId },
+       { maxContentLength: hosted || validatedArgs.returnContent ? Math.ceil(limit * 4 / 3) + 65536 : undefined, maxRedirects: 0, timeout: 30_000 },
+      );
+      const size = attachment.data.size;
+      const data = attachment.data.data;
+      if (!Number.isSafeInteger(size) || Number(size) < 0) throw new Error('Attachment metadata unavailable');
+      if ((hosted || validatedArgs.returnContent) && Number(size) > limit) throw new Error('Attachment exceeds the download limit');
+      if (typeof data !== 'string' || data.length > Math.ceil(Number(size) * 4 / 3) + 4 || !/^[A-Za-z0-9_-]*={0,2}$/.test(data)) throw new Error('Attachment content unavailable');
       let name = validatedArgs.filename || 'attachment';
       let mimeType = 'application/octet-stream';
-      if (!directLocal) {
+      if (!validatedArgs.filename) try {
        const response = await gmail.users.messages.get(
         { userId: 'me', id: validatedArgs.messageId, format: 'full', fields: ATTACHMENT_FIELDS },
         { maxContentLength: 8 * 1024 * 1024, maxRedirects: 0, timeout: 30_000 },
        );
        const part = findAttachmentPart(response.data.payload as GmailMessagePart | undefined, validatedArgs.attachmentId);
-       if (!part || !Number.isSafeInteger(part.body?.size) || Number(part.body?.size) < 0) throw new Error('Attachment metadata unavailable');
-       size = Number(part.body!.size);
-       name = part.filename || 'attachment';
-       mimeType = part.mimeType || 'application/octet-stream';
-      }
-      const limit = validatedArgs.returnContent ? MAX_INLINE_ATTACHMENT_BYTES : MAX_HOSTED_ATTACHMENT_BYTES;
-      if ((hosted || validatedArgs.returnContent) && Number(size) > limit) throw new Error('Attachment exceeds the download limit');
+       if (part) { name = part.filename || name; mimeType = part.mimeType || mimeType; }
+      } catch { /* The attachment endpoint is authoritative; metadata is optional. */ }
+      const buffer = Buffer.from(data, 'base64url');
+      if (buffer.length !== Number(size)) throw new Error('Attachment size mismatch');
       if (hosted && !validatedArgs.returnContent) {
        const { url, expiresInSec } = hosted.createDownloadUrl!(accountSub!, {
         messageId: validatedArgs.messageId, attachmentId: validatedArgs.attachmentId, filename: name, mimeType, size: Number(size),
        });
        return { content: [{ type: "text", text: `Attachment ready: ${name}\nSize: ${size} bytes\nCapability: ${url}\nSend the URL fragment as a Bearer header to its /download endpoint. It expires in ${expiresInSec} seconds.` }] };
       }
-      const attachment = await gmail.users.messages.attachments.get(
-       { userId: 'me', messageId: validatedArgs.messageId, id: validatedArgs.attachmentId },
-       { maxContentLength: size === undefined ? undefined : Math.ceil((hosted || validatedArgs.returnContent ? limit : size) * 4 / 3) + 65536, maxRedirects: 0, timeout: 30_000 },
-      );
-      const data = attachment.data.data;
-      if (typeof data !== 'string' || (size !== undefined && data.length > Math.ceil(size * 4 / 3) + 4) || !/^[A-Za-z0-9_-]*={0,2}$/.test(data)) throw new Error('Attachment content unavailable');
-      const buffer = Buffer.from(data, 'base64url');
-      if ((size !== undefined && buffer.length !== size) || ((hosted || validatedArgs.returnContent) && buffer.length > limit)) throw new Error('Attachment size mismatch');
+
       if (validatedArgs.returnContent) {
        const header = { type: "text", text: `Attachment: ${name}\nType: ${mimeType}\nSize: ${buffer.length} bytes` };
        const data = buffer.toString('base64');

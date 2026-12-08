@@ -25,8 +25,8 @@ describe('attachment tool over the real MCP transport', () => {
  async function setup(hosted: boolean, accounts = 1) {
   let reads = 0;
   const gmail = { users: { messages: {
-   get: async () => { reads++; return { data: { payload: { parts: [{ mimeType: 'application/zip', filename: 'report.zip', body: { attachmentId: 'a1', size: bytes.length } }] } } }; },
-   attachments: { get: async () => { reads++; return { data: { data: bytes.toString('base64url') } }; } },
+   get: async () => { reads++; return { data: { payload: { parts: [{ mimeType: 'application/zip', filename: 'report.zip', body: { attachmentId: 'rotated-id', size: bytes.length } }] } } }; },
+   attachments: { get: async ({ id }: { id: string }) => { reads++; if (id === 'unknown' || id === 'missing') throw new Error('not found'); return { data: { size: bytes.length, data: bytes.toString('base64url') } }; } },
   } } };
   const session: PrincipalSession = {
    principalId: 'p1',
@@ -54,6 +54,7 @@ describe('attachment tool over the real MCP transport', () => {
   expect(reads()).toBe(0);
   const link = await client.callTool({ name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'a1' } });
   expect(contentText(link)).toContain('https://example.test/download#fixture');
+  expect(contentText(link)).toContain('Attachment ready: attachment');
   const inline = await client.callTool({ name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'a1', returnContent: true } });
   expect(contentText(inline)).toContain(bytes.toString('base64'));
   const missing = await client.callTool({ name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'unknown' } });
@@ -78,7 +79,7 @@ describe('attachment tool over the real MCP transport', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gmail-attachment-test-')); dirs.push(dir);
   const result = await client.callTool({ name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'a1', savePath: dir } });
   expect(contentText(result)).toContain('Attachment downloaded successfully');
-  expect(fs.readFileSync(path.join(dir, 'report.zip'))).toEqual(bytes);
+  expect(fs.readFileSync(path.join(dir, 'attachment'))).toEqual(bytes);
   await client.close();
  });
  it('rejects batched inline downloads before fetching any mailbox data', async () => {
