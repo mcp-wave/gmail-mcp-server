@@ -20,7 +20,7 @@ describe('hosted attachment authentication context', () => {
   const key = crypto.randomBytes(32), bearer = 'fixture-bearer-token';
   const gmail = { users: { messages: {
    get: async () => ({ data: { payload: { body: { attachmentId: 'a1', size: 3 }, filename: 'a.txt', mimeType: 'text/plain' } } }),
-   attachments: { get: async () => ({ data: { data: Buffer.from('abc').toString('base64url') } }) },
+   attachments: { get: async () => ({ data: { size: 3, data: Buffer.from('abc').toString('base64url') } }) },
   } } };
   const base: PrincipalSession = { principalId: 'p1', accounts: [{ sub: 's1', email: 'user@example.test', primary: true, scopeNames: ['gmail.readonly'] }], getClient: () => ({ gmail, authorizedScopes: ['gmail.readonly'] }) };
   const app = express();

@@ -26,7 +26,7 @@ describe('attachment tool over the real MCP transport', () => {
   let reads = 0;
   const gmail = { users: { messages: {
    get: async () => { reads++; return { data: { payload: { parts: [{ mimeType: 'application/zip', filename: 'report.zip', body: { attachmentId: 'a1', size: bytes.length } }] } } }; },
-   attachments: { get: async () => { reads++; return { data: { data: bytes.toString('base64url') } }; } },
+   attachments: { get: async ({ id }: { id: string }) => { reads++; if (id === 'unknown' || id === 'missing') throw new Error('not found'); return { data: { size: bytes.length, data: bytes.toString('base64url') } }; } },
   } } };
   const session: PrincipalSession = {
    principalId: 'p1',
