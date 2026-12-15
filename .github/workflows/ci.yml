@@ -171,8 +171,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Recording unattested: no id-token while cloud trust is unknown, see jwaldrip/stoop#426.
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: gmail-ci
       - name: Lint lockfile
         run: npm run lockfile:lint
+        shell: stoop sh {0}
 
       # Scoped to what actually ships. The runtime image installs production
       # dependencies only (see the Dockerfile's runtime stage), so a finding in
@@ -180,12 +185,17 @@ jobs:
       # dev tooling here only trains people to wave the gate through.
       - name: Audit dependencies
         run: npm audit --omit=dev --audit-level=critical
+        # Audit fetches unpinned advisory data and must run when network is observed.
+        shell: stoop sh {0}
 
       - name: Typecheck
         run: npm run typecheck
+        shell: stoop sh {0}
 
       - name: Build
         run: npm run build
+        shell: stoop sh {0}
 
       - name: Test
         run: npm test
+        shell: stoop sh {0}
