@@ -42,7 +42,7 @@ jobs:
           cache: npm
 
       - run: npm ci
-      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+      - uses: jwaldrip/stoop@a1d92c30808106ded53e4ab19465766fa5f3d659 # v0.18.0
         with:
           scope: gmail-verify
       - run: npm run lockfile:lint
