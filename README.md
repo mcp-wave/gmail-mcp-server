@@ -1,6 +1,6 @@
 # Gmail AutoAuth MCP Server (Actively Maintained Fork)
 
-[![Net CI time saved in this repository over the last 30 days](https://metrics.stoop.build/b/mw33g33d6v7hncktos2ettwpwa.svg)](https://github.com/mcp-wave/gmail-mcp-server/actions/workflows/stoop-report.yml)
+[![Net CI time saved in this repository over the last 30 days](https://metrics.stoop.build/b/mw33g33d6v7hncktos2ettwpwa.svg)](https://reports.stoop.build/mcp-wave/gmail-mcp-server)
 
 **Installation:** just tell your Claude to install the MCP from this repo — point it at `https://github.com/ArtyMcLabin/Gmail-MCP-Server` and let it set up. Prefer manual steps? See [Installation & Authentication](#installation--authentication).
 
