@@ -3,6 +3,8 @@ import path from 'path';
 import { lookup as mimeLookup } from 'mime-types';
 import nodemailer from 'nodemailer';
 import { markdownToHtml } from './markdown.js';
+import type { SignatureParts } from './signature.js';
+import { wrapSignatureHtml, SIGNATURE_MARKER } from './signature.js';
 
 /**
  * Helper function to encode email headers containing non-ASCII characters
@@ -39,45 +41,203 @@ export interface ResolvedBody {
 }
 
 /**
+ * The message fields accepted by either MIME builder.
+ *
+ * `rfcMessageId` is the RFC 5322 Message-ID header, not Gmail's opaque
+ * API message id. Updates pass it back unchanged when the live draft has one.
+ */
+export interface EmailMessageArgs {
+ to: string[];
+ subject: string;
+ body?: string;
+ htmlBody?: string;
+ mimeType?: string;
+ from?: string;
+ cc?: string[];
+ bcc?: string[];
+ threadId?: string;
+ inReplyTo?: string;
+ references?: string;
+ rfcMessageId?: string;
+ date?: string;
+ attachments?: AttachmentInput[];
+}
+
+/** Match complete, unquoted signature blocks, never a name in a sentence.
+ * Compare MIME-normalized lines but keep the original Markdown whitespace. */
+function stripTextSignature(body: string, signatureText: string): string {
+ const signature = signatureText.trim().split(/\r\n?|\n/).map(line => line.trimEnd());
+ const lines = body.split(/(?<=\n)/);
+ const kept: string[] = [];
+ let removed = false;
+ for (let i = 0; i < lines.length;) {
+  const next = i + signature.length;
+  const separate = i === 0 || !lines[i - 1].trim() || lines[i - 1].trimEnd() === '--' || signature[0] === '--';
+  if (separate && next <= lines.length && (next === lines.length || !lines[next].trim()) &&
+      signature.every((line, offset) => lines[i + offset].trimEnd() === line)) {
+   removed = true;
+   i = next;
+   if (i < lines.length && !lines[i].trim()) i++;
+  } else {
+   kept.push(lines[i++]);
+  }
+ }
+ return removed ? kept.join('').replace(/(?:\r?\n[ \t]*)+$/, '') : body;
+}
+
+function prepareSignedText(body: string, signature?: SignatureParts | null) {
+ if (!signature?.text.trim()) return { text: body, textForHtml: body };
+ // Unprefixed reply history can contain the same signature as the sender.
+ const history = body.search(/^(?:On .+ wrote:|-----Original Message-----)[ \t]*\r?$/im);
+ const own = history < 0 ? body : body.slice(0, history).trimEnd();
+ const quoted = history < 0 ? '' : body.slice(history);
+ const stripped = stripTextSignature(own, signature.text);
+ const unsigned = stripped.trim() ? `${stripped}\n\n` : '';
+ return {
+  text: `${unsigned}${signature.text}${quoted ? `\n\n${quoted}` : ''}`,
+  textForHtml: quoted ? unsigned + quoted : stripped,
+ };
+}
+
+/**
+ * Split HTML into runs inside and outside `<blockquote>` elements.
+ *
+ * A quoted earlier message belongs to someone else and often carries its own
+ * signature block. That block says nothing about whether this message is signed,
+ * and must never be edited, so every signature decision is made on the runs
+ * outside quotes only. An unclosed blockquote is treated as quoting to the end.
+ */
+function splitQuoted(html: string): Array<{ text: string; quoted: boolean }> {
+ const runs: Array<{ text: string; quoted: boolean }> = [];
+ const tag = /<blockquote\b[^>]*>|<\/blockquote\s*>/gi;
+ let depth = 0;
+ let last = 0;
+ let quoteStart = 0;
+ let match: RegExpExecArray | null;
+
+ while ((match = tag.exec(html)) !== null) {
+  if (match[0][1] !== '/') {
+   if (depth === 0) {
+    runs.push({ text: html.slice(last, match.index), quoted: false });
+    quoteStart = match.index;
+   }
+   depth += 1;
+  } else if (depth > 0) {
+   depth -= 1;
+   if (depth === 0) {
+    runs.push({ text: html.slice(quoteStart, tag.lastIndex), quoted: true });
+    last = tag.lastIndex;
+   }
+  }
+ }
+
+ if (depth > 0) runs.push({ text: html.slice(quoteStart), quoted: true });
+ else runs.push({ text: html.slice(last), quoted: false });
+ return runs;
+}
+
+/** One signature container per `class="... gmail_signature ..."`; the separator span's class is a different word. */
+function countSignatureBlocks(html: string): number {
+ const own = new RegExp(`\\bclass\\s*=\\s*["'][^"']*\\b${SIGNATURE_MARKER}\\b`, 'gi');
+ return (html.match(own) ?? []).length;
+}
+
+/**
+ * Append the signature to an HTML body, exactly once, in Gmail's own form.
+ *
+ * A body already carrying exactly one signature block outside any quoted reply
+ * is left alone. That block is whatever Gmail's web composer wrote, or whatever
+ * the user edited it into, and replacing it with the account default would
+ * discard a deliberate change the same way an unguarded draft edit would. A
+ * signature inside a quoted earlier message does not count: it is the other
+ * party's, and this message still needs its own.
+ *
+ * With no block present, any raw inlined copy is removed first so a caller who
+ * pasted the signature markup into the body does not get a second one. More than
+ * one block means an earlier build doubled it, and the copies this server emits
+ * are removed exactly so one can be put back.
+ */
+function appendHtmlSignature(html: string, signature: SignatureParts | null | undefined, fromMarkdown: boolean): string {
+ if (!signature || !signature.html) return html;
+
+ const runs = splitQuoted(html);
+ const ownText = runs.filter(r => !r.quoted).map(r => r.text).join('');
+ if (countSignatureBlocks(ownText) === 1) return html;
+
+ const wrapped = wrapSignatureHtml(signature.html);
+ // Earlier builds emitted a bare container with no separator; their copies are
+ // removed the same way so an edited draft ends with one block, not two.
+ const legacy = `<div class="${SIGNATURE_MARKER}" data-smartmail="${SIGNATURE_MARKER}">${signature.html}</div>`;
+ const stripped = runs
+  .map(r => {
+   if (r.quoted) return r.text;
+   const own = r.text.split(wrapped).join('').split(legacy).join('');
+   // A Gmail signature can be bare text. Only strip raw HTML as a whole block.
+   return !fromMarkdown && /^<(?:p|div|table)\b/i.test(signature.html)
+    ? own.split(signature.html).join('')
+    : own;
+  })
+  .join('')
+  .replace(/(?:\s*<div><br><\/div>)+\s*$/, '')
+  .replace(/\s*<span class="gmail_signature_prefix">-- <\/span><br>\s*$/, '')
+  .replace(/\s+$/, '');
+
+ if (stripped.trim() === '') return wrapped;
+ // The intervening div is the visual gap Gmail's own composer emits.
+ return `${stripped}\n<div><br></div>\n${wrapped}`;
+}
+
+/**
  * Resolve the body parts of a message from the caller's `body` (Markdown),
  * optional `htmlBody` (verbatim HTML) and optional `mimeType` override.
  *
  * With no `mimeType`, the default is `multipart/alternative`: the raw Markdown
  * source as the text part and its rendered HTML as the HTML part.
+ *
+ * A signature is appended to whichever parts the message carries.
  */
-export function resolveBodyParts(args: { body?: string; htmlBody?: string; mimeType?: string }): ResolvedBody {
- const text = args.body ?? '';
+export function resolveBodyParts(
+ args: Pick<EmailMessageArgs, 'body' | 'htmlBody' | 'mimeType'>,
+ signature?: SignatureParts | null,
+): ResolvedBody {
+ const rawText = args.body ?? '';
+ // The HTML is rendered from the body with the signature taken out, because a
+ // body carrying the plain-text signature would otherwise render it into the
+ // HTML part as ordinary Markdown, where no signature block is there to be
+ // recognised and the real one gets appended underneath it.
+ const { text, textForHtml } = prepareSignedText(rawText, signature);
 
  if (args.mimeType === 'text/plain') {
   return { mimeType: 'text/plain', text };
  }
 
- const html = args.htmlBody ?? markdownToHtml(text);
+ const baseHtml = args.htmlBody ?? markdownToHtml(textForHtml);
+ const html = appendHtmlSignature(baseHtml, signature, args.htmlBody === undefined);
 
  if (args.mimeType === 'text/html') {
   return { mimeType: 'text/html', html };
  }
 
- // Default (mimeType omitted, or 'multipart/alternative'): both parts.
- // A blank body with no htmlBody yields no HTML at all -- send a single plain part
- // rather than a multipart message with an empty HTML half.
+ // A blank body with no htmlBody yields no HTML at all, so send a single plain
+ // part rather than a multipart message with an empty HTML half. The check runs
+ // after the append so a signature alone still earns an HTML part.
  if (html === '') {
   return { mimeType: 'text/plain', text };
  }
  return { mimeType: 'multipart/alternative', text, html };
 }
 
-export function createEmailMessage(validatedArgs: any): string {
+export function createEmailMessage(validatedArgs: EmailMessageArgs, signature?: SignatureParts | null): string {
  const encodedSubject = encodeEmailHeader(sanitizeHeaderValue(validatedArgs.subject));
  // Resolve the body parts: Markdown-rendered HTML by default (see resolveBodyParts)
- const resolved = resolveBodyParts(validatedArgs);
+ const resolved = resolveBodyParts(validatedArgs, signature);
  const mimeType = resolved.mimeType;
 
  // Generate a random boundary string for multipart messages
  const boundary = `----=_NextPart_${Math.random().toString(36).substring(2)}`;
 
  // Validate email addresses
- (validatedArgs.to as string[]).forEach(email => {
+ validatedArgs.to.forEach(email => {
   if (!validateEmail(email)) {
    throw new Error(`Recipient email address is invalid: ${email}`);
   }
@@ -85,9 +245,13 @@ export function createEmailMessage(validatedArgs: any): string {
 
  // Sanitize all user-supplied header values to prevent CRLF injection
  const from = sanitizeHeaderValue(validatedArgs.from || 'me');
- const to = (validatedArgs.to as string[]).map(sanitizeHeaderValue).join(', ');
- const cc = validatedArgs.cc ? (validatedArgs.cc as string[]).map(sanitizeHeaderValue).join(', ') : '';
- const bcc = validatedArgs.bcc ? (validatedArgs.bcc as string[]).map(sanitizeHeaderValue).join(', ') : '';
+ const to = validatedArgs.to.map(sanitizeHeaderValue).join(', ');
+ const cc = validatedArgs.cc ? validatedArgs.cc.map(sanitizeHeaderValue).join(', ') : '';
+ const bcc = validatedArgs.bcc ? validatedArgs.bcc.map(sanitizeHeaderValue).join(', ') : '';
+ const rfcMessageId = validatedArgs.rfcMessageId
+  ? sanitizeHeaderValue(validatedArgs.rfcMessageId)
+  : '';
+ const date = validatedArgs.date ? sanitizeHeaderValue(validatedArgs.date) : '';
  const inReplyTo = validatedArgs.inReplyTo ? sanitizeHeaderValue(validatedArgs.inReplyTo) : '';
  const references = validatedArgs.references
   ? sanitizeHeaderValue(validatedArgs.references)
@@ -100,6 +264,8 @@ export function createEmailMessage(validatedArgs: any): string {
   cc ? `Cc: ${cc}` : '',
   bcc ? `Bcc: ${bcc}` : '',
   `Subject: ${encodedSubject}`,
+  rfcMessageId ? `Message-ID: ${rfcMessageId}` : '',
+  date ? `Date: ${date}` : '',
   inReplyTo ? `In-Reply-To: ${inReplyTo}` : '',
   references ? `References: ${references}` : '',
   'MIME-Version: 1.0',
@@ -199,9 +365,9 @@ export function resolveAttachments(inputs: AttachmentInput[] = []): NodemailerAt
  });
 }
 
-export async function createEmailWithNodemailer(validatedArgs: any): Promise<string> {
+export async function createEmailWithNodemailer(validatedArgs: EmailMessageArgs, signature?: SignatureParts | null): Promise<string> {
  // Validate email addresses
- (validatedArgs.to as string[]).forEach(email => {
+ validatedArgs.to.forEach(email => {
   if (!validateEmail(email)) {
    throw new Error(`Recipient email address is invalid: ${email}`);
   }
@@ -219,8 +385,12 @@ export async function createEmailWithNodemailer(validatedArgs: any): Promise<str
  // Resolve the body parts: Markdown-rendered HTML by default (see resolveBodyParts).
  // nodemailer omits a part entirely when its field is undefined, which is how
  // text/plain-only and text/html-only stay single-part here.
- const resolved = resolveBodyParts(validatedArgs);
+ const resolved = resolveBodyParts(validatedArgs, signature);
 
+ const rfcMessageId = validatedArgs.rfcMessageId
+  ? sanitizeHeaderValue(validatedArgs.rfcMessageId)
+  : undefined;
+ const date = validatedArgs.date ? sanitizeHeaderValue(validatedArgs.date) : undefined;
  const mailOptions = {
   from: validatedArgs.from || 'me', // Gmail API uses default send-as if 'me', or specified alias
   to: validatedArgs.to.join(', '),
@@ -230,6 +400,8 @@ export async function createEmailWithNodemailer(validatedArgs: any): Promise<str
   text: resolved.text,
   html: resolved.html,
   attachments: attachments,
+  messageId: rfcMessageId,
+  date,
   inReplyTo: validatedArgs.inReplyTo,
   references: validatedArgs.references || validatedArgs.inReplyTo
  };

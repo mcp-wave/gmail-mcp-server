@@ -5,6 +5,14 @@ import { MAX_HOSTED_ATTACHMENT_BYTES, safeDownloadFilename, verifyDownloadToken 
 
 const MAX_JSON_BYTES = Math.ceil(MAX_HOSTED_ATTACHMENT_BYTES * 4 / 3) + 65_536;
 const MAX_CONCURRENT_DOWNLOADS = 4;
+let activeDownloads = 0;
+
+// Both issuing a capability and redeeming it fetch the entire attachment.
+export function tryAcquireDownload(): (() => void) | undefined {
+    if (activeDownloads >= MAX_CONCURRENT_DOWNLOADS) return undefined;
+    activeDownloads++;
+    return () => { activeDownloads--; };
+}
 
 type ClientProvider = { getForUser(sub: string): Promise<{
     gmail: { users: { messages: { attachments: { get(
@@ -16,7 +24,6 @@ type ClientProvider = { getForUser(sub: string): Promise<{
 
 /** The fragment is never transmitted in a URL; clients present it as a bearer header. */
 export function createDownloadHandler(key: Buffer, store: OAuthStore, cache: ClientProvider, resourceUrl: string, mcpScope: string): RequestHandler {
-    let active = 0;
     const audience = new URL(resourceUrl).href;
     return async (req, res) => {
         res.set({ 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
@@ -24,8 +31,8 @@ export function createDownloadHandler(key: Buffer, store: OAuthStore, cache: Cli
         const match = /^Bearer ([A-Za-z0-9_.-]+)$/i.exec(req.get('authorization') || '');
         const claims = match ? verifyDownloadToken(key, match[1]) : null;
         if (!claims) { unavailable(); return; }
-        if (active >= MAX_CONCURRENT_DOWNLOADS) { res.status(503).type('text/plain').send('Download capacity reached.'); return; }
-        active++;
+        const releaseSlot = tryAcquireDownload();
+        if (!releaseSlot) { res.status(503).type('text/plain').send('Download capacity reached.'); return; }
         const controller = new AbortController();
         let settled = false;
         let closed = false;
@@ -34,7 +41,7 @@ export function createDownloadHandler(key: Buffer, store: OAuthStore, cache: Cli
             if (!released && settled && closed) {
                 released = true;
                 clearTimeout(timer);
-                active--;
+                releaseSlot();
             }
         };
         const onClose = () => {

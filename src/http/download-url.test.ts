@@ -7,8 +7,10 @@ const claims = { principalId: 'principal', sub: 'account', membershipVersion: 0,
 
 describe('attachment download capabilities', () => {
     it('round trips without placing the capability in the request path', () => {
-        const { url } = buildDownloadUrl('https://gmail.example', key, claims, Math.floor(Date.now() / 1000) + 120);
+        const { url, expiresInSec } = buildDownloadUrl('https://gmail.example', key, claims, Math.floor(Date.now() / 1000) + 120);
         const parsed = new URL(url);
+        expect(parsed.origin).toBe('https://gmail.example');
+        expect(expiresInSec).toBeGreaterThan(0);
         expect(parsed.pathname).toBe('/download');
         expect(verifyDownloadToken(key, parsed.hash.slice(1))).toMatchObject(claims);
     });
@@ -34,7 +36,12 @@ describe('attachment download capabilities', () => {
         expect(verifyDownloadToken(key, oversize, 101_000)).toBeNull();
     });
 
+    it.each(['', 'nodot', '.sig', 'body.', 'a.b.c'])('rejects malformed token %j', (t) => {
+        expect(verifyDownloadToken(key, t)).toBeNull();
+    });
+
     it('sanitizes filenames without exposing filesystem paths or header controls', () => {
+        expect(safeDownloadFilename('')).toBe('attachment');
         expect(safeDownloadFilename('../../etc/passwd')).toBe('passwd');
         expect(safeDownloadFilename('a"b\r\nc.txt')).toBe('a_b__c.txt');
         expect(safeDownloadFilename('a'.repeat(199) + '😀x')).toBe('a'.repeat(199) + '😀');

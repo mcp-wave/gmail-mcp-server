@@ -25,7 +25,10 @@ describe('attachment tool over the real MCP transport', () => {
  async function setup(hosted: boolean, accounts = 1) {
   let reads = 0;
   const gmail = { users: { messages: {
-   get: async () => { reads++; return { data: { payload: { parts: [{ mimeType: 'application/zip', filename: 'report.zip', body: { attachmentId: 'rotated-id', size: bytes.length } }] } } }; },
+   get: async () => { reads++; return { data: { payload: { parts: [
+    { mimeType: 'application/zip', filename: 'report.zip', body: { attachmentId: 'rotated-id', size: bytes.length } },
+    { mimeType: 'image/png', filename: 'image.png', body: { attachmentId: 'image', size: bytes.length } },
+   ] } } }; },
    attachments: { get: async ({ id }: { id: string }) => { reads++; if (id === 'unknown' || id === 'missing') throw new Error('not found'); return { data: { size: bytes.length, data: bytes.toString('base64url') } }; } },
   } } };
   const session: PrincipalSession = {
@@ -74,13 +77,28 @@ describe('attachment tool over the real MCP transport', () => {
   await client.close();
  });
 
- it('keeps local file output for a stdio-style session', async () => {
+ it('saves separate local files when Gmail metadata no longer matches either attachment', async () => {
   const { client } = await setup(false);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gmail-attachment-test-')); dirs.push(dir);
-  const result = await client.callTool({ name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'a1', savePath: dir } });
-  expect(contentText(result)).toContain('Attachment downloaded successfully');
-  expect(fs.readFileSync(path.join(dir, 'attachment'))).toEqual(bytes);
-  await client.close();
+  try {
+   for (const attachmentId of ['a1', '../different/id']) {
+    const result = await client.callTool({ name: 'download_attachment', arguments: { messageId: 'm1', attachmentId, savePath: dir } });
+    expect(contentText(result)).toContain('Attachment downloaded successfully');
+   }
+   const names = fs.readdirSync(dir);
+   expect(names).toHaveLength(2);
+   for (const name of names) expect(fs.readFileSync(path.join(dir, name))).toEqual(bytes);
+  } finally { await client.close(); }
+ });
+
+ it('returns the inline image with its MIME type even with a local filename override', async () => {
+  const { client } = await setup(false);
+  try {
+   const result = await client.callTool({ name: 'download_attachment', arguments: {
+    messageId: 'm1', attachmentId: 'image', filename: 'renamed.bin', returnContent: true,
+   } });
+   expect(result.content).toContainEqual({ type: 'image', mimeType: 'image/png', data: bytes.toString('base64') });
+  } finally { await client.close(); }
  });
  it('rejects batched inline downloads before fetching any mailbox data', async () => {
   const { client, reads, url } = await setup(true);

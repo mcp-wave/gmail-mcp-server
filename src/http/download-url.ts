@@ -1,3 +1,4 @@
+// Short-lived signed download URLs for attachments (remote mode).
 import crypto from 'crypto';
 
 export const DOWNLOAD_URL_TTL_SEC = 15 * 60;
@@ -14,6 +15,7 @@ export interface DownloadSpec {
 
 export interface DownloadClaims extends DownloadSpec {
     principalId: string;
+    /** Google subject of the linked account the attachment is fetched with. */
     sub: string;
     accessTokenHash: string;
     membershipVersion: number;
