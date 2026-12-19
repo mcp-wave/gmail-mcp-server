@@ -58,6 +58,12 @@ export function createStatelessMcpEndpoint(
     const bridge = new ClientRequestBridge(relay);
 
     const post: RequestHandler = async (req, res) => {
+        // One batched response retains every result until the whole batch finishes.
+        if (Array.isArray(req.body) && req.body.some((item: any) =>
+            item?.method === 'tools/call' && item?.params?.name === 'download_attachment' && item?.params?.arguments?.returnContent === true)) {
+            jsonRpcError(res, 400, -32600, 'Inline attachment downloads cannot be batched.');
+            return;
+        }
         const principalId = principalOf(req);
 
         // An answer to something we asked (elicitation) belongs to the request

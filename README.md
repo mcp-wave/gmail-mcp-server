@@ -1,5 +1,7 @@
 # Gmail AutoAuth MCP Server (Actively Maintained Fork)
 
+[![Net CI time saved in this repository over the last 30 days](https://metrics.stoop.build/b/mw33g33d6v7hncktos2ettwpwa.svg)](https://github.com/mcp-wave/gmail-mcp-server/actions/workflows/stoop-report.yml)
+
 **Installation:** just tell your Claude to install the MCP from this repo — point it at `https://github.com/ArtyMcLabin/Gmail-MCP-Server` and let it set up. Prefer manual steps? See [Installation & Authentication](#installation--authentication).
 
 [![CI](https://github.com/ArtyMcLabin/Gmail-MCP-Server/actions/workflows/ci.yml/badge.svg)](https://github.com/ArtyMcLabin/Gmail-MCP-Server/actions/workflows/ci.yml)
@@ -597,26 +599,32 @@ Attachments (2):
 - spreadsheet.xlsx (application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, 89 KB, ID: BWHkeL8gkUt-j4HDRp6o98g_juI...)
 ```
 
-### 4. **Download Attachment (`download_attachment`)**
-Downloads an email attachment. Local (stdio) mode saves it to your filesystem. Remote (HTTP) mode returns a short-lived download URL instead, so a large file never passes through the model's context.
+### 4. Download Attachment (`download_attachment`)
 
-```json
-{
-  "messageId": "182ab45cd67ef",
-  "attachmentId": "ANGjdJ9fkTs-i3GCQo5o97f_itG...",
-  "savePath": "/path/to/downloads",
-  "filename": "downloaded_document.pdf"
-}
-```
+Pass `messageId` and `attachmentId` from `read_email`. When the connection has
+multiple accounts, pass the exact `account` as well.
 
-Parameters:
-- `messageId`: The ID of the email containing the attachment
-- `attachmentId`: The attachment ID (shown in enhanced email display)
-- `returnContent`: Return the file inline in the tool result (optional, max 10 MB; images as image content, other types as an embedded base64 resource). Costly for large files; prefer the default.
-- `savePath`: Directory to save the file (optional, defaults to current directory; stdio only)
-- `filename`: Custom filename (optional, uses original filename if not provided; stdio only)
+- **Local stdio:** saves the attachment in the current directory. Optional
+  `savePath` and `filename` select another local destination.
+- **Hosted HTTP:** returns a short-lived capability such as
+  `https://gmail.example/download#<capability>`. The fragment is a credential for one attachment.
+  Send it in the `Authorization: Bearer <capability>` header to the same URL
+  without the fragment. Disable redirects and do not log the URL or header.
+  The capability expires within 15 minutes or when its originating connection
+  expires, whichever comes first. Revoking the connection or unlinking the
+  mailbox also prevents later retrieval. Hosted downloads are limited to 30 MiB.
+- **Inline:** set `returnContent: true` for an MCP image or embedded resource,
+  limited to 10 MiB. Inline bytes enter the MCP result and may consume context.
+  Gmail can issue different attachment identifiers on separate message reads;
+  use the identifier returned by `read_email` rather than matching it against
+  a later read. If the filename is unavailable, the download uses `attachment`.
 
-**Remote mode:** the result contains a URL such as `https://your-host/download/<token>`. Fetch it with `curl -o file URL` or any download tool; no `Authorization` header is needed. The token is HMAC-signed, names exactly one attachment, expires after 15 minutes, and stops working if the mailbox is unlinked. Anyone holding the link can download that file until it expires, so treat it as sensitive.
+Hosted mode rejects `savePath` and `filename` because those paths belong to the
+server, not the remote client. A failed or oversized request does not create a
+server-side attachment file.
+For failed attachment requests, hosted logs include the provider status when
+available or a predefined failure category. They exclude mailbox content and
+capability credentials.
 
 ### 5. Search Emails (`search_emails`)
 Searches for emails using Gmail search syntax.

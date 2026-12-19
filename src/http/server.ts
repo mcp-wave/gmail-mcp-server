@@ -21,8 +21,9 @@ import { GmailOAuthProvider } from './provider.js';
 import { GmailClientCache, exchangeGoogleCode, buildGoogleAuthUrl, ReauthRequiredError } from './google.js';
 import type { OAuthStore } from './store.js';
 import { rejectedAllowlistEntry } from '../send-policy.js';
+import { hostedAttachmentContext } from './download-session.js';
+import { createDownloadHandler } from './download-route.js';
 import type { PrincipalSession, Account, ResolveSession, SendPolicy } from '../session.js';
-import { buildDownloadUrl, verifyDownloadToken, safeDownloadFilename } from './download-url.js';
 
 export type { McpServerFactory };
 
@@ -64,7 +65,9 @@ export async function startHttpServer(createMcpServer: McpServerFactory): Promis
     const resolveSession: ResolveSession = async (extra) => {
         const principalId = extra?.authInfo?.extra?.principalId as string | undefined;
         if (!principalId) throw new ReauthRequiredError('Missing authentication context.');
-        return buildPrincipalSession(config, store, cache, provider, principalId);
+        const session = await buildPrincipalSession(config, store, cache, provider, principalId);
+        session.hosted = hostedAttachmentContext(config.baseUrl, config.encryptionKey, principalId, extra?.authInfo, session.membershipVersion ?? 0);
+        return session;
     };
 
     const app = express();
@@ -271,48 +274,7 @@ export async function startHttpServer(createMcpServer: McpServerFactory): Promis
     app.delete('/mcp', origin, bearer, mcp.methodNotAllowed);
 
     app.get('/healthz', (_req, res) => res.json({ status: 'ok' }));
-
-    // Attachment download by signed, short-lived URL. The token IS the credential
-    // (the agent fetching it has no bearer), so it names exactly one attachment,
-    // expires quickly, and is re-checked against the principal's current accounts.
-    app.get('/download/:token', async (req: Request, res: Response) => {
-        const claims = verifyDownloadToken(config.encryptionKey, String(req.params.token));
-        if (!claims) {
-            res.status(404).type('text/plain').send('Download link is invalid or expired.');
-            return;
-        }
-        try {
-            const principal = await store.getPrincipal(claims.principalId);
-            if (!principal || !principal.accountSubs.includes(claims.sub)) {
-                res.status(404).type('text/plain').send('Download link is invalid or expired.');
-                return;
-            }
-            const { gmail } = await cache.getForUser(claims.sub);
-            const response = await gmail.users.messages.attachments.get({
-                userId: 'me',
-                messageId: claims.messageId,
-                id: claims.attachmentId,
-            });
-            if (!response.data.data) {
-                res.status(404).type('text/plain').send('Attachment not found.');
-                return;
-            }
-            const buffer = Buffer.from(response.data.data, 'base64url');
-            const filename = safeDownloadFilename(claims.filename);
-            res.set({
-                'Content-Type': claims.mimeType,
-                'Content-Length': String(buffer.length),
-                'Content-Disposition': `attachment; filename="${filename.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-                'Cache-Control': 'private, no-store',
-                'X-Content-Type-Options': 'nosniff',
-                'Content-Security-Policy': "sandbox; default-src 'none'",
-            });
-            res.send(buffer);
-        } catch (err: any) {
-            console.error('Attachment download failed:', err?.message || err);
-            res.status(502).type('text/plain').send('Could not fetch the attachment from Gmail.');
-        }
-    });
+    app.get('/download', createDownloadHandler(config.encryptionKey, store, cache, config.resourceUrl, config.mcpScope));
 
     app.listen(config.port, () => {
         console.error(`Gmail MCP server (http) listening on port ${config.port}`);
@@ -451,9 +413,8 @@ async function buildPrincipalSession(
     if (accounts.length === 0) throw new ReauthRequiredError('No active mailbox. Please reconnect.');
 
     return {
-        createDownloadUrl: (sub, spec) =>
-            buildDownloadUrl(config.baseUrl, config.encryptionKey, { ...spec, principalId, sub }),
         principalId,
+        membershipVersion: principal.membershipVersion ?? 0,
         accounts,
         getClient: (sub: string) => {
             const c = clients.get(sub);
