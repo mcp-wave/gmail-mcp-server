@@ -240,6 +240,26 @@ describe('Email signatures', () => {
   expect(resolved.html).not.toContain(SIGNATURE_MARKER);
  });
 
+ it('keeps a short signature in words, prose and quoted replies in both MIME parts', () => {
+  const short = { text: 'Sam', html: 'Sam' };
+  const body = 'Samantha, ask Sam about this.  \nSam\ncan help.\n\n> Sam\n> Earlier message';
+  const signed = resolveBodyParts({ body }, short);
+  expect(signed.text).toBe(`${body}\n\nSam`);
+  expect(signed.html).toContain('Samantha, ask Sam about this.');
+  expect(signed.html).toContain('<blockquote>');
+  expect(signed.html).toContain('<p>Sam');
+  expect(resolveBodyParts({ body: signed.text }, short)).toEqual(signed);
+ });
+
+ it('preserves quoted history and moves only the sender signature block', () => {
+  const short = { text: 'Sam', html: '<p>Sam</p>' };
+  const body = 'Reply\n\nSam\n\nMore details.\n\nOn Monday, Taylor wrote:\nEarlier message\n\nSam';
+  const signed = resolveBodyParts({ body }, short);
+  expect(signed.text).toBe('Reply\n\nMore details.\n\nSam\n\nOn Monday, Taylor wrote:\nEarlier message\n\nSam');
+  expect(occurrences(signed.html ?? '', '<p>Sam</p>')).toBe(2);
+  expect(resolveBodyParts({ body: signed.text }, short).text).toBe(signed.text);
+ });
+
  it('does not sign twice when body already ends with the signature text', () => {
   const bodyWithSig = 'Hello world\n\n-- \nJane Doe\nAcme Corp';
   const resolved = resolveBodyParts({ body: bodyWithSig }, signature);

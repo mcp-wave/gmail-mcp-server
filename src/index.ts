@@ -9,6 +9,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { google } from 'googleapis';
 import { OAuth2Client } from 'google-auth-library';
+import { randomUUID } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -25,6 +26,7 @@ import { toolDefinitions, toMcpTools, getToolByName, SendEmailSchema, ReadEmailS
 import { gmailMessageToJson, emailToTxt, emailToHtml, EmailAttachment } from "./email-export.js";
 import type { Account, PrincipalSession, ResolveSession, SendPolicy } from "./session.js";
 import { MAX_HOSTED_ATTACHMENT_BYTES, MAX_INLINE_ATTACHMENT_BYTES } from "./http/download-url.js";
+import { tryAcquireDownload } from "./http/download-route.js";
 import { disallowedRecipients, emailAddressOf, isPublicEmailDomain, rejectedAllowlistEntry, type SendContext } from "./send-policy.js";
 import { readAllSettings, setSignature, updateSendAs, setVacationResponder, formatSettingsSnapshot } from "./settings-manager.js";
 import { buildDraftSnapshot, mergeDraftEdit, assertFresh, assertAttachmentsSafe, describeMerge, draftToken, StaleDraftError, type DraftSnapshot } from "./draft-manager.js";
@@ -1461,15 +1463,8 @@ async function executeTool(
      // whatever they wrote.
      const current = await loadDraftSnapshot(gmail, draftId);
 
-     try {
-      assertFresh(current, baseToken);
-      assertAttachmentsSafe(current, { ...editArgs, dropAttachments });
-     } catch (error: any) {
-      if (error instanceof StaleDraftError) {
-       return errText(`${error.message}\n\n${formatDraftSnapshot(error.currentSnapshot)}`);
-      }
-      return errText(`Error: ${error.message}`);
-     }
+     assertFresh(current, baseToken);
+     assertAttachmentsSafe(current, { ...editArgs, dropAttachments });
 
      const merged = mergeDraftEdit(current, { ...editArgs, dropAttachments });
      const messageArgs = merged.messageArgs;
@@ -1500,6 +1495,8 @@ async function executeTool(
      const messageRequest: any = { raw: encodedMessage };
      if (messageArgs.threadId) messageRequest.threadId = messageArgs.threadId;
 
+     // Signature lookup and MIME preparation can outlive an edit made in Gmail.
+     assertFresh(await loadDraftSnapshot(gmail, draftId), baseToken);
      const response = await gmail.users.drafts.update({
       userId: 'me',
       id: draftId,
@@ -2040,6 +2037,8 @@ async function executeTool(
     }
     case "download_attachment": {
      const validatedArgs = DownloadAttachmentSchema.parse(args);
+     const releaseSlot = hosted ? tryAcquireDownload() : undefined;
+     if (hosted && !releaseSlot) return { ...errText('Download capacity reached.'), isError: true };
      try {
       if (!hasScope(authorizedScopes, ['gmail.readonly', 'gmail.modify'])) throw new Error('Mailbox lacks read access');
       if (hosted && (validatedArgs.savePath !== undefined || validatedArgs.filename !== undefined)) {
@@ -2058,16 +2057,20 @@ async function executeTool(
       if (!Number.isSafeInteger(size) || Number(size) < 0) throw new Error('Attachment metadata unavailable');
       if ((hosted || validatedArgs.returnContent) && Number(size) > limit) throw new Error('Attachment exceeds the download limit');
       if (typeof data !== 'string' || data.length > Math.ceil(Number(size) * 4 / 3) + 4 || !/^[A-Za-z0-9_-]*={0,2}$/.test(data)) throw new Error('Attachment content unavailable');
-      let name = validatedArgs.filename || 'attachment';
+      let originalFilename: string | undefined;
       let mimeType = 'application/octet-stream';
-      if (!validatedArgs.filename) try {
+      if (validatedArgs.returnContent || !validatedArgs.filename) try {
        const response = await gmail.users.messages.get(
         { userId: 'me', id: validatedArgs.messageId, format: 'full', fields: ATTACHMENT_FIELDS },
         { maxContentLength: 8 * 1024 * 1024, maxRedirects: 0, timeout: 30_000 },
        );
        const part = findAttachmentPart(response.data.payload as GmailMessagePart | undefined, validatedArgs.attachmentId);
-       if (part) { name = part.filename || name; mimeType = part.mimeType || mimeType; }
+       if (part) {
+        originalFilename = part.filename || undefined;
+        mimeType = part.mimeType || mimeType;
+       }
       } catch { /* The attachment endpoint is authoritative; metadata is optional. */ }
+      const name = originalFilename || 'attachment';
       const buffer = Buffer.from(data, 'base64url');
       if (buffer.length !== Number(size)) throw new Error('Attachment size mismatch');
       if (hosted && !validatedArgs.returnContent) {
@@ -2086,12 +2089,13 @@ async function executeTool(
        } }] };
       }
       const savePath = validatedArgs.savePath || process.cwd();
-      const filename = path.basename(validatedArgs.filename || name);
+      const requestedName = validatedArgs.filename || originalFilename;
+      const filename = requestedName ? path.basename(requestedName) : `attachment-${randomUUID()}`;
       if (!fs.existsSync(savePath)) fs.mkdirSync(savePath, { recursive: true });
       const resolvedSavePath = path.resolve(savePath);
       const fullPath = path.resolve(resolvedSavePath, filename);
       if (!fullPath.startsWith(resolvedSavePath + path.sep) && fullPath !== resolvedSavePath) throw new Error('Invalid filename');
-      fs.writeFileSync(fullPath, buffer);
+      fs.writeFileSync(fullPath, buffer, { flag: requestedName ? 'w' : 'wx' });
       return { content: [{ type: "text", text: `Attachment downloaded successfully:\nFile: ${filename}\nSize: ${buffer.length} bytes\nSaved to: ${fullPath}` }] };
      } catch (err) {
       const code = (err as { code?: unknown })?.code;
@@ -2099,6 +2103,8 @@ async function executeTool(
       const message = err instanceof Error && allowed.includes(err.message) ? err.message : 'provider_error';
       console.error('Attachment retrieval failed', { code: typeof code === 'number' ? code : undefined, reason: message });
       return { isError: true, content: [{ type: "text", text: 'Failed to download attachment.' }] };
+     } finally {
+      releaseSlot?.();
      }
     }
 
@@ -2507,6 +2513,9 @@ async function executeTool(
      throw new Error(`Unknown tool: ${name}`);
    }
   } catch (error: any) {
+   if (error instanceof StaleDraftError) {
+    return { ...errText(`${error.message}\n\n${formatDraftSnapshot(error.currentSnapshot)}`), isError: true };
+   }
    // A dead Google grant (revoked by the user, or expired — refresh tokens
    // only last 7 days while the OAuth app is External+Testing) surfaces as
    // invalid_grant. Clear the stale client/grant and tell the user to

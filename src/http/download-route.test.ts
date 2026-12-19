@@ -4,6 +4,9 @@ import express from 'express';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { EventEmitter } from 'node:events';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createMcpServer } from '../index.js';
 import { createDownloadHandler } from './download-route.js';
 import { buildDownloadUrl, MAX_HOSTED_ATTACHMENT_BYTES, signDownloadToken } from './download-url.js';
 import type { AccessTokenRecord, OAuthStore } from './store.js';
@@ -30,13 +33,14 @@ describe('hosted attachment downloads', () => {
         let entered: (() => void) | undefined;
         let enteredPromise: Promise<void> | undefined;
         let heldCalls = 0;
+        let holdCount = 4;
         const optionsSeen: unknown[] = [];
         const store = {
             getAccessTokenByHash: async (hash: string) => hash === claims.accessTokenHash ? access : undefined,
             getPrincipal: async () => linked ? { id: 'p1', primarySub: 's1', accountSubs: ['s1'], membershipVersion: version } : undefined,
         } as unknown as OAuthStore;
         const cache = { getForUser: async () => ({ scopeNames: scopes, gmail: { users: { messages: { attachments: { get: async (_params: unknown, opts: unknown) => {
-            calls++; optionsSeen.push(opts); if (wait) { if (++heldCalls === 4) entered?.(); await wait; } return { data: { data } };
+            calls++; optionsSeen.push(opts); if (wait) { if (++heldCalls === holdCount) entered?.(); await wait; } return { data: { data } };
         } } } } } }) };
         const app = express();
         app.get('/download', createDownloadHandler(key, store, cache, 'https://gmail.example:443/mcp', 'gmail'));
@@ -50,7 +54,7 @@ describe('hosted attachment downloads', () => {
             revoke: () => { access = undefined; }, unlink: () => { linked = false; },
             relink: () => { linked = true; version++; },
             denyScope: () => { scopes = ['gmail.send']; }, changeData: (v: string) => { data = v; },
-            hold: () => { wait = new Promise<void>(resolve => { release = resolve; }); enteredPromise = new Promise<void>(resolve => { entered = resolve; }); return enteredPromise; }, release: () => release?.() };
+            hold: (count = 4) => { holdCount = count; wait = new Promise<void>(resolve => { release = resolve; }); enteredPromise = new Promise<void>(resolve => { entered = resolve; }); return enteredPromise; }, release: () => release?.() };
     }
 
     it('returns exact bytes and safe headers through separate handler instances', async () => {
@@ -105,6 +109,50 @@ describe('hosted attachment downloads', () => {
         expect((await Promise.all(pending)).map(response => response.status)).toEqual([200, 200, 200, 200]);
         const oversized = signDownloadToken(key, { ...claims, size: MAX_HOSTED_ATTACHMENT_BYTES + 1 }, now() + 60);
         expect((await f.get(oversized)).status).toBe(404);
+    });
+
+    it('shares capacity between hosted MCP fetches and HTTP redemptions', async () => {
+        const f = await setup();
+        let entered!: () => void;
+        let release!: () => void;
+        const fetching = new Promise<void>(resolve => { entered = resolve; });
+        const held = new Promise<void>(resolve => { release = resolve; });
+        const read = vi.fn(async () => {
+            if (read.mock.calls.length === 1) { entered(); await held; }
+            return { data: { size: bytes.length, data: bytes.toString('base64url') } };
+        });
+        const gmail = { users: { messages: { attachments: { get: read }, get: async () => ({ data: {} }) } } };
+        const server = createMcpServer(() => ({
+            principalId: 'p1', accounts: [{ sub: 's1', email: 'account@example.test', primary: true, scopeNames: ['gmail.readonly'] }],
+            getClient: () => ({ gmail, authorizedScopes: ['gmail.readonly'] }),
+            hosted: { createDownloadUrl: () => ({ url: f.capability, expiresInSec: 60 }) },
+        }));
+        const client = new Client({ name: 'test', version: '1' });
+        const [a, b] = InMemoryTransport.createLinkedPair();
+        await server.connect(a);
+        await client.connect(b);
+        const download = (returnContent = false) => client.callTool({
+            name: 'download_attachment', arguments: { messageId: 'm1', attachmentId: 'a1', returnContent },
+        });
+        const mint = download();
+        await fetching;
+        const busy = f.hold(3);
+        const pending = Array.from({ length: 3 }, () => f.get());
+        await busy;
+        try {
+            expect((await download()).isError).toBe(true);
+            expect((await download(true)).isError).toBe(true);
+            expect(read).toHaveBeenCalledTimes(1);
+            release();
+            expect((await mint).isError).not.toBe(true);
+            expect((await download()).isError).not.toBe(true);
+        } finally {
+            release();
+            f.release();
+            await Promise.all([mint, ...pending]);
+            await client.close();
+            await server.close();
+        }
     });
 
     it('holds response slots until slow clients finish or close', async () => {
