@@ -63,54 +63,40 @@ export interface EmailMessageArgs {
  attachments?: AttachmentInput[];
 }
 
-/**
- * Normalise a text block so a copy that has been through MIME is still
- * recognisable: CRLF becomes LF and trailing whitespace comes off each line.
- * Line endings survive a Gmail round trip changed, so a byte comparison
- * against the stored signature would miss every copy it is meant to find.
- */
-function normalizeText(str: string): string {
- return str
-  .replace(/\r\n?/g, '\n')
-  .split('\n')
-  .map(line => line.replace(/[ \t]+$/, ''))
-  .join('\n');
-}
-
-/**
- * Remove every copy of the signature from a text body.
- *
- * The cycle this exists for is draft_email, read_draft, update_draft: read_draft
- * hands back a body with the signature already in it, and an agent that edits
- * that body returns it with the signature somewhere in the middle rather than at
- * the end. Checking only the end of the body misses it and appends a second
- * copy, so every copy is removed wherever it sits and exactly one is put back.
- *
- * A body with no copy in it is returned untouched, so an unsigned message is
- * never reflowed just by passing through here.
- */
+/** Match complete, unquoted signature blocks, never a name in a sentence.
+ * Compare MIME-normalized lines but keep the original Markdown whitespace. */
 function stripTextSignature(body: string, signatureText: string): string {
- const needle = normalizeText(signatureText).trim();
- if (needle === '') return body;
-
- const normalized = normalizeText(body);
- if (!normalized.includes(needle)) return body;
-
- return normalized
-  .split(needle)
-  .join('')
-  // Removing a copy leaves the blank line that separated it from the body.
-  .replace(/\n{3,}/g, '\n\n')
-  .replace(/\s+$/, '');
+ const signature = signatureText.trim().split(/\r\n?|\n/).map(line => line.trimEnd());
+ const lines = body.split(/(?<=\n)/);
+ const kept: string[] = [];
+ let removed = false;
+ for (let i = 0; i < lines.length;) {
+  const next = i + signature.length;
+  const separate = i === 0 || !lines[i - 1].trim() || lines[i - 1].trimEnd() === '--' || signature[0] === '--';
+  if (separate && next <= lines.length && (next === lines.length || !lines[next].trim()) &&
+      signature.every((line, offset) => lines[i + offset].trimEnd() === line)) {
+   removed = true;
+   i = next;
+   if (i < lines.length && !lines[i].trim()) i++;
+  } else {
+   kept.push(lines[i++]);
+  }
+ }
+ return removed ? kept.join('').replace(/(?:\r?\n[ \t]*)+$/, '') : body;
 }
 
-/** Append the signature to a text body, exactly once, at the end. */
-function appendTextSignature(body: string, signature?: SignatureParts | null): string {
- if (!signature || !signature.text) return body;
-
- const stripped = stripTextSignature(body, signature.text);
- if (stripped.trim() === '') return signature.text;
- return `${stripped}\n\n${signature.text}`;
+function prepareSignedText(body: string, signature?: SignatureParts | null) {
+ if (!signature?.text.trim()) return { text: body, textForHtml: body };
+ // Unprefixed reply history can contain the same signature as the sender.
+ const history = body.search(/^(?:On .+ wrote:|-----Original Message-----)[ \t]*\r?$/im);
+ const own = history < 0 ? body : body.slice(0, history).trimEnd();
+ const quoted = history < 0 ? '' : body.slice(history);
+ const stripped = stripTextSignature(own, signature.text);
+ const unsigned = stripped.trim() ? `${stripped}\n\n` : '';
+ return {
+  text: `${unsigned}${signature.text}${quoted ? `\n\n${quoted}` : ''}`,
+  textForHtml: quoted ? unsigned + quoted : stripped,
+ };
 }
 
 /**
@@ -171,7 +157,7 @@ function countSignatureBlocks(html: string): number {
  * one block means an earlier build doubled it, and the copies this server emits
  * are removed exactly so one can be put back.
  */
-function appendHtmlSignature(html: string, signature?: SignatureParts | null): string {
+function appendHtmlSignature(html: string, signature: SignatureParts | null | undefined, fromMarkdown: boolean): string {
  if (!signature || !signature.html) return html;
 
  const runs = splitQuoted(html);
@@ -183,9 +169,14 @@ function appendHtmlSignature(html: string, signature?: SignatureParts | null): s
  // removed the same way so an edited draft ends with one block, not two.
  const legacy = `<div class="${SIGNATURE_MARKER}" data-smartmail="${SIGNATURE_MARKER}">${signature.html}</div>`;
  const stripped = runs
-  .map(r => (r.quoted
-   ? r.text
-   : r.text.split(wrapped).join('').split(legacy).join('').split(signature.html).join('')))
+  .map(r => {
+   if (r.quoted) return r.text;
+   const own = r.text.split(wrapped).join('').split(legacy).join('');
+   // A Gmail signature can be bare text. Only strip raw HTML as a whole block.
+   return !fromMarkdown && /^<(?:p|div|table)\b/i.test(signature.html)
+    ? own.split(signature.html).join('')
+    : own;
+  })
   .join('')
   .replace(/(?:\s*<div><br><\/div>)+\s*$/, '')
   .replace(/\s*<span class="gmail_signature_prefix">-- <\/span><br>\s*$/, '')
@@ -214,21 +205,18 @@ export function resolveBodyParts(
  // body carrying the plain-text signature would otherwise render it into the
  // HTML part as ordinary Markdown, where no signature block is there to be
  // recognised and the real one gets appended underneath it.
- const textForHtml = signature?.text ? stripTextSignature(rawText, signature.text) : rawText;
+ const { text, textForHtml } = prepareSignedText(rawText, signature);
 
  if (args.mimeType === 'text/plain') {
-  return { mimeType: 'text/plain', text: appendTextSignature(rawText, signature) };
+  return { mimeType: 'text/plain', text };
  }
 
  const baseHtml = args.htmlBody ?? markdownToHtml(textForHtml);
+ const html = appendHtmlSignature(baseHtml, signature, args.htmlBody === undefined);
 
  if (args.mimeType === 'text/html') {
-  return { mimeType: 'text/html', html: appendHtmlSignature(baseHtml, signature) };
+  return { mimeType: 'text/html', html };
  }
-
- // Default (mimeType omitted, or 'multipart/alternative'): both parts.
- const text = appendTextSignature(rawText, signature);
- const html = appendHtmlSignature(baseHtml, signature);
 
  // A blank body with no htmlBody yields no HTML at all, so send a single plain
  // part rather than a multipart message with an empty HTML half. The check runs

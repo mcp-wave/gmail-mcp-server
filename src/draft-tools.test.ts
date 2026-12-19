@@ -12,7 +12,10 @@
  *    subject cannot wipe out a body the user rewrote.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createMcpServer } from './index.js';
 import {
     buildDraftSnapshot,
     mergeDraftEdit,
@@ -49,6 +52,53 @@ function snapshot(overrides: Partial<DraftSnapshot> = {}): DraftSnapshot {
         ...overrides,
     };
 }
+
+it('refuses a draft changed while resolving the signature and returns the newer version', async () => {
+    let version = '1';
+    const update = vi.fn(async () => ({ data: { message: { id: 'm-1', historyId: '3' } } }));
+    const gmail = { users: {
+        drafts: {
+            get: async () => ({ data: { id: 'r-1', message: {
+                id: 'm-1', historyId: version,
+                payload: {
+                    headers: [{ name: 'To', value: 'recipient@example.com' }],
+                    mimeType: 'text/plain',
+                    body: { data: Buffer.from(version === '1' ? 'Original' : 'Edited in Gmail').toString('base64url') },
+                },
+            } } }),
+            update,
+        },
+        settings: { sendAs: { list: async () => {
+            version = '2';
+            return { data: { sendAs: [{ sendAsEmail: 'edit@example.test', isDefault: true, signature: 'Sam' }] } };
+        } } },
+    } };
+    const server = createMcpServer(() => ({
+        principalId: 'p1',
+        accounts: [{ sub: 's1', email: 'edit@example.test', primary: true, scopeNames: ['gmail.compose'] }],
+        getClient: () => ({ gmail, authorizedScopes: ['gmail.compose'] }),
+    }));
+    const client = new Client({ name: 'test', version: '1' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    await client.connect(b);
+    try {
+        const edit = (token: string) => client.callTool({ name: 'update_draft', arguments: {
+            draftId: 'r-1', baseToken: token, subject: 'Revised',
+        } });
+        const refused = await edit(draftToken('m-1', '1'));
+        expect(update).not.toHaveBeenCalled();
+        expect(refused.isError).toBe(true);
+        expect(JSON.stringify(refused.content)).toContain('Edited in Gmail');
+        expect(JSON.stringify(refused.content)).toContain(draftToken('m-1', '2'));
+        const result = await edit(draftToken('m-1', '2'));
+        expect(result.isError).not.toBe(true);
+        expect(update).toHaveBeenCalledTimes(1);
+    } finally {
+        await client.close();
+        await server.close();
+    }
+});
 
 describe('draftToken', () => {
     it('changes when the message is modified in place', () => {

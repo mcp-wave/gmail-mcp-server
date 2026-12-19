@@ -42,11 +42,18 @@ jobs:
           cache: npm
 
       - run: npm ci
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: gmail-verify
       - run: npm run lockfile:lint
-      # Production dependencies only — that is what the runtime image contains.
+        shell: stoop sh {0}
+      # Production dependencies only; the audit fetches unpinned advisory data.
       - run: npm audit --omit=dev --audit-level=critical
+        shell: stoop sh {0}
       - run: npm run typecheck
+        shell: stoop sh {0}
       - run: npm test
+        shell: stoop sh {0}
 
   deploy:
     name: Build & Deploy

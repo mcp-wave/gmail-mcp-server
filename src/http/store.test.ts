@@ -109,8 +109,10 @@ describe('FileOAuthStore token families', () => {
         await store.putAccessToken(at, { clientId: 'c1', principalId: 's', mcpScope: 'gmail', resource: 'r', familyId: 'fam', expiresAtSec: now + 3600 });
         await store.putRefreshToken(rt, { clientId: 'c1', principalId: 's', mcpScope: 'gmail', resource: 'r', familyId: 'fam', createdAtSec: now, used: false });
         expect(await store.getAccessToken(at)).toBeDefined();
+        expect(await store.getAccessTokenByHash(hashToken(at))).toBeDefined();
         await store.revokeFamily('fam');
         expect(await store.getAccessToken(at)).toBeUndefined();
+        expect(await store.getAccessTokenByHash(hashToken(at))).toBeUndefined();
         expect(await store.getRefreshToken(rt)).toBeUndefined();
     });
 });
@@ -169,4 +171,20 @@ describe('FileOAuthStore sweep', () => {
         expect(await store.getAccessToken(live)).toBeDefined();
         fs.rmSync(dir, { recursive: true, force: true });
     });
+});
+
+it('persists membership changes across unlink and relink', async () => {
+    const dir = tmpDir();
+    const key = crypto.randomBytes(32);
+    try {
+        const store = new FileOAuthStore(dir, key);
+        await store.createPrincipal({ id: 'p', primarySub: 'primary', accountSubs: ['primary', 'second'], createdAt: Date.now() });
+        await store.unlinkAccount('p', 'second');
+        expect((await store.getPrincipal('p'))?.membershipVersion).toBe(1);
+        await store.addAccountToPrincipal('p', 'second');
+        const reloaded = new FileOAuthStore(dir, key);
+        expect((await reloaded.getPrincipal('p'))?.membershipVersion).toBe(2);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });

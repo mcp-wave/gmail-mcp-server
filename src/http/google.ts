@@ -25,11 +25,12 @@ export interface GoogleIdentity {
 }
 
 function newGoogleClient(config: HttpConfig): OAuth2Client {
-    return new OAuth2Client(
-        config.googleKeys.clientId,
-        config.googleKeys.clientSecret,
-        config.googleCallbackUrl,
-    );
+    return new OAuth2Client({
+        clientId: config.googleKeys.clientId,
+        clientSecret: config.googleKeys.clientSecret,
+        redirectUri: config.googleCallbackUrl,
+        transporterOptions: { timeout: 30_000 },
+    });
 }
 
 /** Keep only the Gmail scopes we recognize (drop openid/email/profile etc.). */

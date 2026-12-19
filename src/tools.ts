@@ -188,7 +188,7 @@ export const CreateFilterFromTemplateSchema = z.object({
 export const DownloadAttachmentSchema = z.object({
  messageId: z.string().describe("ID of the email message containing the attachment"),
  attachmentId: z.string().describe("ID of the attachment to download"),
- returnContent: z.boolean().optional().describe("Return the attachment bytes inline in the tool result instead of a file or a link. Images come back as image content, everything else as an embedded base64 resource. Capped at 10 MB and costly for large files, so prefer the default. On the remote server the default is a short-lived download URL; on local stdio it is saving to disk."),
+ returnContent: z.boolean().optional().describe("Return bytes inline (up to 10 MiB) instead of a hosted capability or local file."),
  filename: z.string().optional().describe("Filename to save the attachment as (if not provided, uses original filename). Local stdio only"),
  savePath: z.string().optional().describe("Directory path to save the attachment (defaults to current directory). Local stdio only"),
 });
@@ -309,7 +309,7 @@ export const toolDefinitions: ToolDefinition[] = [
  },
  {
   name: "download_attachment",
-  description: "Downloads an email attachment. Local stdio saves it to a path. The remote server returns a short-lived download URL to fetch (e.g. with curl), or the bytes inline with returnContent.",
+  description: "Retrieve an attachment. Stdio saves a file; hosted mode returns a short-lived download capability, or inline bytes with returnContent.",
   schema: DownloadAttachmentSchema,
   scopes: ["gmail.readonly", "gmail.modify"],
   annotations: { title: "Download Attachment", readOnlyHint: true },

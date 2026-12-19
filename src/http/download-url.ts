@@ -1,93 +1,80 @@
 // Short-lived signed download URLs for attachments (remote mode).
-//
-// Returning a large attachment as a base64 blob in a tool result burns the
-// model's context and hits transport limits, so the remote server instead hands
-// back a URL the agent can fetch (curl, a download tool, a browser). The URL is a
-// stateless capability: an HMAC-signed token naming one principal, one linked
-// account, one message and one attachment, valid for a few minutes. Nothing is
-// stored server-side, so it works across instances and restarts.
-
 import crypto from 'crypto';
 
 export const DOWNLOAD_URL_TTL_SEC = 15 * 60;
+export const MAX_HOSTED_ATTACHMENT_BYTES = 30 * 1024 * 1024;
+export const MAX_INLINE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 export interface DownloadSpec {
     messageId: string;
     attachmentId: string;
     filename: string;
     mimeType: string;
+    size: number;
 }
 
 export interface DownloadClaims extends DownloadSpec {
     principalId: string;
     /** Google subject of the linked account the attachment is fetched with. */
     sub: string;
-    /** Expiry, unix seconds. */
+    accessTokenHash: string;
+    membershipVersion: number;
+    iat: number;
     exp: number;
 }
 
-// Separate key from the token-encryption key so the two uses cannot be confused.
-function signingKey(encryptionKey: Buffer): Buffer {
-    return crypto.createHmac('sha256', encryptionKey).update('gmail-mcp-download-url-v1').digest();
+function signingKey(key: Buffer): Buffer {
+    return crypto.createHmac('sha256', key).update('gmail-mcp-download-url-v1').digest();
 }
 
-function sign(key: Buffer, body: string): string {
-    return crypto.createHmac('sha256', key).update(body).digest('base64url');
+function signature(key: Buffer, body: string): string {
+    return crypto.createHmac('sha256', signingKey(key)).update(body).digest('base64url');
 }
 
-/** Mint a signed token for one attachment. */
 export function signDownloadToken(
-    encryptionKey: Buffer,
-    claims: Omit<DownloadClaims, 'exp'>,
-    now: number = Date.now(),
-    ttlSec: number = DOWNLOAD_URL_TTL_SEC,
+    key: Buffer,
+    claims: Omit<DownloadClaims, 'iat' | 'exp'>,
+    accessExpiresAtSec: number,
+    now = Date.now(),
 ): string {
-    const payload: DownloadClaims = { ...claims, exp: Math.floor(now / 1000) + ttlSec };
-    const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-    return `${body}.${sign(signingKey(encryptionKey), body)}`;
+    const iat = Math.floor(now / 1000);
+    const exp = Math.min(iat + DOWNLOAD_URL_TTL_SEC, accessExpiresAtSec);
+    if (!Number.isSafeInteger(accessExpiresAtSec) || exp <= iat) throw new Error('Access token expired');
+    const body = Buffer.from(JSON.stringify({ ...claims, iat, exp })).toString('base64url');
+    return `${body}.${signature(key, body)}`;
 }
 
-/** Verify signature and expiry. Returns the claims, or null for any invalid token. */
-export function verifyDownloadToken(
-    encryptionKey: Buffer,
-    token: string,
-    now: number = Date.now(),
-): DownloadClaims | null {
-    const dot = token.indexOf('.');
-    if (dot <= 0 || dot === token.length - 1) return null;
-    const body = token.slice(0, dot);
-    const given = Buffer.from(token.slice(dot + 1));
-    const expected = Buffer.from(sign(signingKey(encryptionKey), body));
-    if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return null;
-
-    let claims: unknown;
-    try {
-        claims = JSON.parse(Buffer.from(body, 'base64url').toString('utf-8'));
-    } catch {
-        return null;
-    }
-    if (!claims || typeof claims !== 'object') return null;
-    const c = claims as Record<string, unknown>;
-    for (const k of ['principalId', 'sub', 'messageId', 'attachmentId', 'filename', 'mimeType'] as const) {
-        if (typeof c[k] !== 'string') return null;
-    }
-    if (typeof c.exp !== 'number' || c.exp * 1000 <= now) return null;
+export function verifyDownloadToken(key: Buffer, token: string, now = Date.now()): DownloadClaims | null {
+    if (token.length > 8192 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(token)) return null;
+    const [body, supplied] = token.split('.');
+    const actual = Buffer.from(supplied);
+    const expected = Buffer.from(signature(key, body));
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+    let parsed: unknown;
+    try { parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const c = parsed as Record<string, unknown>;
+    if (!['principalId', 'sub', 'messageId', 'attachmentId', 'filename', 'mimeType'].every(
+        field => typeof c[field] === 'string' && (c[field] as string).length > 0 && (c[field] as string).length <= 2048,
+    ) || typeof c.accessTokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(c.accessTokenHash) ||
+        !Number.isSafeInteger(c.size) || Number(c.size) < 0 || Number(c.size) > MAX_HOSTED_ATTACHMENT_BYTES ||
+        !Number.isSafeInteger(c.membershipVersion) || Number(c.membershipVersion) < 0 ||
+        !Number.isSafeInteger(c.iat) || !Number.isSafeInteger(c.exp)) return null;
+    const second = Math.floor(now / 1000);
+    if (Number(c.iat) > second || Number(c.exp) <= second || Number(c.exp) - Number(c.iat) > DOWNLOAD_URL_TTL_SEC) return null;
     return c as unknown as DownloadClaims;
 }
 
-/** Full URL for an attachment download. */
-export function buildDownloadUrl(
-    baseUrl: string,
-    encryptionKey: Buffer,
-    claims: Omit<DownloadClaims, 'exp'>,
-): { url: string; expiresInSec: number } {
-    const token = signDownloadToken(encryptionKey, claims);
-    return { url: `${baseUrl}/download/${token}`, expiresInSec: DOWNLOAD_URL_TTL_SEC };
+export function buildDownloadUrl(baseUrl: string, key: Buffer, claims: Omit<DownloadClaims, 'iat' | 'exp'>, accessExpiresAtSec: number): { url: string; expiresInSec: number } {
+    const now = Date.now();
+    const normalized = { ...claims, filename: safeDownloadFilename(claims.filename), mimeType: claims.mimeType.slice(0, 255) || 'application/octet-stream' };
+    const token = signDownloadToken(key, normalized, accessExpiresAtSec, now);
+    if (!verifyDownloadToken(key, token, now)) throw new Error('Invalid attachment capability');
+    return { url: `${baseUrl}/download#${token}`, expiresInSec: Math.min(DOWNLOAD_URL_TTL_SEC, accessExpiresAtSec - Math.floor(now / 1000)) };
 }
 
-/** Strip anything that could break out of a Content-Disposition header value. */
 export function safeDownloadFilename(name: string): string {
     const base = name.split(/[\\/]/).pop() || 'attachment';
-    // eslint-disable-next-line no-control-regex
-    return base.replace(/[\u0000-\u001f\u007f"]/g, '_').slice(0, 200) || 'attachment';
+    const valid = Buffer.from(base.replace(/[\u0000-\u001f\u007f"]/g, '_'), 'utf8').toString('utf8');
+    return Array.from(valid).slice(0, 200).join('') || 'attachment';
 }
